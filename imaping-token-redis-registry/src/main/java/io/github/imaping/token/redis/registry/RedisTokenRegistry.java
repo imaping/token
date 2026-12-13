@@ -1,6 +1,7 @@
 package io.github.imaping.token.redis.registry;
 
 import io.github.imaping.token.api.model.RefreshToken;
+import io.github.imaping.token.api.model.TimeoutAccessToken;
 import io.github.imaping.token.api.model.Token;
 import io.github.imaping.token.api.registry.AbstractTokenRegistry;
 import lombok.RequiredArgsConstructor;
@@ -111,15 +112,19 @@ public class RedisTokenRegistry extends AbstractTokenRegistry {
             return 0;
         }
         int deleted = 0;
+        boolean allSucceeded = true;
         for (final Object member : members) {
             try {
                 deleted += deleteToken(String.valueOf(member));
             } catch (final Exception e) {
+                allSucceeded = false;
                 log.error("Failed to delete the refresh token [{}] of access token [{}]",
                         member, normalizedAccessTokenId, e);
             }
         }
-        client.delete(accessKey);
+        if (allSucceeded) {
+            client.delete(accessKey);
+        }
         return deleted;
     }
 
@@ -175,7 +180,10 @@ public class RedisTokenRegistry extends AbstractTokenRegistry {
     }
 
     @Override
-    public Stream<? extends Token> getSessionsFor(final String principalId) {
+    public Stream<? extends Token> getTokensFor(final String principalId) {
+        if (StringUtils.isBlank(principalId)) {
+            return Stream.empty();
+        }
         val members = client.opsForSet().members(getPrincipalTokensKey(principalId));
         if (members == null || members.isEmpty()) {
             return Stream.empty();
@@ -184,6 +192,11 @@ public class RedisTokenRegistry extends AbstractTokenRegistry {
                 .map(String::valueOf)
                 .map(tokenId -> toSessionToken(principalId, tokenId))
                 .filter(Objects::nonNull);
+    }
+
+    @Override
+    public Stream<? extends Token> getSessionsFor(final String principalId) {
+        return getTokensFor(principalId).filter(TimeoutAccessToken.class::isInstance);
     }
 
     private Token storeToken(final Token token) {
@@ -213,8 +226,15 @@ public class RedisTokenRegistry extends AbstractTokenRegistry {
             return;
         }
         final String accessKey = getAccessRefreshIndexKey(normalizedAccessTokenId);
+        final Long existingTtl = client.getExpire(accessKey, TimeUnit.SECONDS);
         client.opsForSet().add(accessKey, refreshTokenId);
-        if (timeout > 0) {
+        if (timeout <= 0) {
+            if (existingTtl == null || existingTtl >= 0) {
+                client.persist(accessKey);
+            }
+            return;
+        }
+        if (existingTtl == null || existingTtl == -2L || (existingTtl >= 0 && existingTtl < timeout)) {
             client.expire(accessKey, timeout, TimeUnit.SECONDS);
         }
     }

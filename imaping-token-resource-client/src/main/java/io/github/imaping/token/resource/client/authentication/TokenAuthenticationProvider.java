@@ -20,11 +20,12 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
-import java.time.Duration;
 
 @Slf4j
 public class TokenAuthenticationProvider implements AuthenticationProvider {
@@ -130,8 +131,16 @@ public class TokenAuthenticationProvider implements AuthenticationProvider {
             return true;
         }
         final long now = System.currentTimeMillis();
-        final Long previous = usageWriteTimes.asMap().put(token.getId(), now);
-        return previous == null || now - previous >= usageWriteInterval.toMillis();
+        final long intervalMs = usageWriteInterval.toMillis();
+        final AtomicBoolean shouldWrite = new AtomicBoolean(false);
+        usageWriteTimes.asMap().compute(token.getId(), (key, previous) -> {
+            if (previous == null || now - previous >= intervalMs) {
+                shouldWrite.set(true);
+                return now;
+            }
+            return previous;
+        });
+        return shouldWrite.get();
     }
 
     @Override

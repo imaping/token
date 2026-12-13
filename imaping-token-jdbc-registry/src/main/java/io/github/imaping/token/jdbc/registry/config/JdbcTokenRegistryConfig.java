@@ -13,7 +13,8 @@ import io.github.imaping.token.jdbc.registry.TokenRegistryMapper;
 import io.github.imaping.token.jdbc.registry.dialect.JdbcTokenDialectResolver;
 import io.github.imaping.token.jdbc.registry.schema.JdbcTokenSchemaInitializer;
 import lombok.extern.slf4j.Slf4j;
-import org.mybatis.spring.annotation.MapperScan;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
 import org.springframework.boot.autoconfigure.AutoConfigureBefore;
@@ -24,7 +25,9 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.DependsOn;
 import org.springframework.core.env.Environment;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.util.ClassUtils;
 
 import javax.sql.DataSource;
@@ -54,7 +57,6 @@ import javax.sql.DataSource;
         "io.github.imaping.token.redis.registry.config.TokenConfig",
         "io.github.imaping.token.api.config.TokenApiConfig",
         "io.github.imaping.token.api.config.TokenSchedulingConfiguration"})
-@MapperScan(basePackageClasses = TokenRegistryMapper.class)
 public class JdbcTokenRegistryConfig {
 
     private static final String REDIS_REGISTRY_CLASS = "io.github.imaping.token.redis.registry.RedisTokenRegistry";
@@ -99,12 +101,37 @@ public class JdbcTokenRegistryConfig {
         return new JdbcTokenSchemaInitializer(dataSource, properties.getRegistry().getJdbc(), dialectResolver);
     }
 
+    /**
+     * 通过 {@link SqlSessionTemplate} 显式注册并获取 {@link TokenRegistryMapper}.
+     *
+     * <p>不引入 {@code @MapperScan} / {@code MapperFactoryBean},避免触发 MyBatis-Plus 自动扫描
+     * 条件失活而导致宿主应用仅标注 {@code @Mapper} 的业务接口无法被扫描.</p>
+     *
+     * @param sqlSessionTemplate MyBatis 会话模板
+     * @return 注册表 Mapper 代理
+     */
     @Bean
+    @ConditionalOnMissingBean(TokenRegistryMapper.class)
+    public TokenRegistryMapper tokenRegistryMapper(final SqlSessionTemplate sqlSessionTemplate) {
+        final org.apache.ibatis.session.Configuration configuration = sqlSessionTemplate.getConfiguration();
+        if (!configuration.hasMapper(TokenRegistryMapper.class)) {
+            configuration.addMapper(TokenRegistryMapper.class);
+        }
+        return sqlSessionTemplate.getMapper(TokenRegistryMapper.class);
+    }
+
+    @Bean
+    @DependsOn("jdbcTokenSchemaInitializer")
     @ConditionalOnMissingBean(name = "jdbcTokenRegistry")
     public JdbcTokenRegistry jdbcTokenRegistry(final TokenRegistryMapper tokenRegistryMapper,
                                                final JdbcTokenDialectResolver dialectResolver,
-                                               final IMapingTokenConfigurationProperties properties) {
-        return new JdbcTokenRegistry(tokenRegistryMapper, properties.getRegistry().getJdbc(), dialectResolver);
+                                               final IMapingTokenConfigurationProperties properties,
+                                               final ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+        return new JdbcTokenRegistry(
+                tokenRegistryMapper,
+                properties.getRegistry().getJdbc(),
+                dialectResolver,
+                transactionManagerProvider.getIfAvailable());
     }
 
     @Bean
@@ -123,12 +150,13 @@ public class JdbcTokenRegistryConfig {
     @Bean
     @ConditionalOnMissingBean(name = "tokenRegistryCleaner")
     public TokenRegistryCleaner tokenRegistryCleaner(@Qualifier("jdbcTokenRegistry") final JdbcTokenRegistry jdbcTokenRegistry,
+                                                     @Qualifier(LockRepository.BEAN_NAME) final LockRepository lockRepository,
                                                      final IMapingTokenConfigurationProperties properties) {
         if (!properties.getRegistry().getCleaner().getSchedule().isEnabled()) {
             log.debug("Token registry cleaner is not enabled; expired tokens are removed lazily on read.");
             return NoOpTokenRegistryCleaner.getInstance();
         }
-        return new JdbcTokenRegistryCleaner(jdbcTokenRegistry, properties.getRegistry().getJdbc());
+        return new JdbcTokenRegistryCleaner(jdbcTokenRegistry, properties.getRegistry().getJdbc(), lockRepository);
     }
 
     private static void validate(final Environment environment) {

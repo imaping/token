@@ -1,9 +1,9 @@
 package io.github.imaping.token.jdbc.registry;
 
+import io.github.imaping.token.api.lock.LockRepository;
 import io.github.imaping.token.api.model.Token;
 import io.github.imaping.token.api.registry.TokenRegistryCleaner;
 import io.github.imaping.token.configuration.model.token.JdbcTokenRegistryProperties;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -19,24 +19,42 @@ import java.util.concurrent.atomic.AtomicLong;
  * @since 0.0.1
  */
 @Slf4j
-@RequiredArgsConstructor
 public class JdbcTokenRegistryCleaner implements TokenRegistryCleaner {
+
+    private static final String CLEAN_LOCK_KEY = "jdbc-token-registry-cleaner";
 
     private final JdbcTokenRegistry tokenRegistry;
 
     private final JdbcTokenRegistryProperties properties;
 
+    private final LockRepository lockRepository;
+
     private final AtomicLong runs = new AtomicLong();
+
+    public JdbcTokenRegistryCleaner(final JdbcTokenRegistry tokenRegistry,
+                                    final JdbcTokenRegistryProperties properties) {
+        this(tokenRegistry, properties, LockRepository.noOp());
+    }
+
+    public JdbcTokenRegistryCleaner(final JdbcTokenRegistry tokenRegistry,
+                                    final JdbcTokenRegistryProperties properties,
+                                    final LockRepository lockRepository) {
+        this.tokenRegistry = tokenRegistry;
+        this.properties = properties;
+        this.lockRepository = lockRepository == null ? LockRepository.noOp() : lockRepository;
+    }
 
     @Override
     public int clean() {
+        return lockRepository.execute(CLEAN_LOCK_KEY, this::cleanInternal).orElseGet(() -> {
+            log.debug("Skipping database token registry cleanup because another node holds the cleanup lock");
+            return 0;
+        });
+    }
+
+    private int cleanInternal() {
         final int batchSize = Math.max(1, properties.getBatchSize());
-        int total = 0;
-        int deleted;
-        do {
-            deleted = tokenRegistry.deleteExpiredBatch(batchSize);
-            total += deleted;
-        } while (deleted >= batchSize);
+        int total = tokenRegistry.deleteExpiredByTime(batchSize);
 
         if (shouldRunFullScan()) {
             total += tokenRegistry.deleteExpiredBySemantics(batchSize);
@@ -68,6 +86,6 @@ public class JdbcTokenRegistryCleaner implements TokenRegistryCleaner {
      */
     private boolean shouldRunFullScan() {
         final int interval = properties.getFullScanInterval();
-        return interval > 0 && runs.incrementAndGet() % interval == 1;
+        return interval > 0 && (runs.incrementAndGet() - 1) % interval == 0;
     }
 }

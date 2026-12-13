@@ -19,7 +19,9 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -93,7 +95,7 @@ public class JdbcTokenSchemaInitializer implements InitializingBean {
     private void initialize(final Connection connection,
                             final TokenRegistryDialect dialect,
                             final JdbcTokenSchemaInitializationMode mode) throws SQLException {
-        final Optional<String> table = locateTable(connection);
+        final Optional<TableLocation> table = locateTable(connection);
         if (table.isEmpty()) {
             if (mode == JdbcTokenSchemaInitializationMode.VALIDATE) {
                 throw new IllegalStateException("The token registry table [" + JdbcTokenEntity.TABLE_NAME
@@ -103,7 +105,7 @@ public class JdbcTokenSchemaInitializer implements InitializingBean {
             createTable(connection, dialect);
             return;
         }
-        validateTable(connection, table.get(), dialect);
+        validateTable(connection, table.get(), dialect, mode);
     }
 
     private void createTable(final Connection connection, final TokenRegistryDialect dialect) {
@@ -144,9 +146,11 @@ public class JdbcTokenSchemaInitializer implements InitializingBean {
     }
 
     private void validateTable(final Connection connection,
-                               final String tableName,
-                               final TokenRegistryDialect dialect) {
-        final Optional<Map<String, Long>> metadata = readColumns(connection, tableName);
+                               final TableLocation location,
+                               final TokenRegistryDialect dialect,
+                               final JdbcTokenSchemaInitializationMode mode) {
+        final String tableName = location.tableName();
+        final Optional<Map<String, Long>> metadata = readColumns(connection, location);
         if (metadata.isEmpty()) {
             log.debug("Unable to read the column metadata of table [{}]; skipping the structure check", tableName);
             return;
@@ -156,16 +160,21 @@ public class JdbcTokenSchemaInitializer implements InitializingBean {
                 .filter(column -> !columns.containsKey(column))
                 .toList();
         if (!missingColumns.isEmpty()) {
-            log.warn("Token registry table [{}] does not match the expected layout of the database dialect [{}]; "
-                            + "missing column(s) {}. Start with a clean table and let the module create it from [{}], "
-                            + "or apply the same structure manually. Token operations may fail until then.",
-                    tableName, dialect.getId(), missingColumns, dialect.getSchemaScriptLocation());
+            final String message = "Token registry table [" + tableName
+                    + "] does not match the expected layout of the database dialect [" + dialect.getId()
+                    + "]; missing column(s) " + missingColumns
+                    + ". Start with a clean table and let the module create it from ["
+                    + dialect.getSchemaScriptLocation() + "], or apply the same structure manually.";
+            if (mode == JdbcTokenSchemaInitializationMode.VALIDATE) {
+                throw new IllegalStateException(message);
+            }
+            log.warn("{} Token operations may fail until then.", message);
             return;
         }
         log.info("Token registry table [{}] already exists and matches the expected layout of the database dialect [{}]",
                 tableName, dialect.getId());
         warnOnShortPayloadColumn(tableName, columns);
-        warnOnMissingIndexes(connection, tableName);
+        warnOnMissingIndexes(connection, location);
     }
 
     private static void warnOnShortPayloadColumn(final String tableName, final Map<String, Long> columns) {
@@ -177,8 +186,9 @@ public class JdbcTokenSchemaInitializer implements InitializingBean {
         }
     }
 
-    private void warnOnMissingIndexes(final Connection connection, final String tableName) {
-        final Set<String> indexes = readIndexes(connection, tableName);
+    private void warnOnMissingIndexes(final Connection connection, final TableLocation location) {
+        final String tableName = location.tableName();
+        final Set<String> indexes = readIndexes(connection, location);
         if (indexes.isEmpty()) {
             log.debug("Unable to read the index metadata of table [{}]; skipping the index check", tableName);
             return;
@@ -194,53 +204,57 @@ public class JdbcTokenSchemaInitializer implements InitializingBean {
         }
     }
 
-    private Optional<String> locateTable(final Connection connection) throws SQLException {
+    /**
+     * 在当前连接作用域内定位注册表.
+     *
+     * <p>优先按连接的 {@code (catalog, schema)} 精确定位;仅当两者均非空时才退化为单维度
+     * {@code (null, schema)} / {@code (catalog, null)} 以兼容不同驱动语义,
+     * 绝不放宽到 {@code (null, null)},避免把同实例其他库/schema 中的同名表误判为当前库已建表.</p>
+     */
+    private Optional<TableLocation> locateTable(final Connection connection) throws SQLException {
         final DatabaseMetaData metaData = connection.getMetaData();
         final String catalog = catalogOf(connection);
         final String schema = schemaOf(connection);
-        for (final String candidate : List.of(JdbcTokenEntity.TABLE_NAME,
+        final Set<String> candidates = new LinkedHashSet<>(List.of(
+                JdbcTokenEntity.TABLE_NAME,
                 JdbcTokenEntity.TABLE_NAME.toLowerCase(Locale.ROOT),
-                JdbcTokenEntity.TABLE_NAME.toUpperCase(Locale.ROOT))) {
-            if (tableExists(metaData, candidate, catalog, schema)) {
-                return Optional.of(candidate);
+                JdbcTokenEntity.TABLE_NAME.toUpperCase(Locale.ROOT)));
+        for (final MetadataScope scope : metadataScopes(catalog, schema)) {
+            for (final String candidate : candidates) {
+                if (tableExists(metaData, candidate, scope.catalog(), scope.schema())) {
+                    return Optional.of(new TableLocation(scope.catalog(), scope.schema(), candidate));
+                }
             }
         }
         return Optional.empty();
     }
 
-    /**
-     * 判断表是否存在.
-     *
-     * <p>先用连接自身的 catalog / schema 精确定位;没有命中时再放开到所有 schema 兜底,
-     * 以兼容部分驱动对 catalog 与 schema 的不同理解(MariaDB 与 PostgreSQL 语义不同).</p>
-     */
+    private static List<MetadataScope> metadataScopes(final String catalog, final String schema) {
+        final List<MetadataScope> scopes = new ArrayList<>(3);
+        scopes.add(new MetadataScope(catalog, schema));
+        if (catalog != null && schema != null) {
+            scopes.add(new MetadataScope(null, schema));
+            scopes.add(new MetadataScope(catalog, null));
+        }
+        return scopes;
+    }
+
     private static boolean tableExists(final DatabaseMetaData metaData,
                                        final String tableName,
                                        final String catalog,
                                        final String schema) throws SQLException {
         try (ResultSet resultSet = metaData.getTables(catalog, schema, tableName, TABLE_TYPES)) {
-            if (resultSet.next()) {
-                return true;
-            }
-        }
-        try (ResultSet resultSet = metaData.getTables(null, null, tableName, TABLE_TYPES)) {
             return resultSet.next();
         }
     }
 
-    private Optional<Map<String, Long>> readColumns(final Connection connection, final String tableName) {
+    private Optional<Map<String, Long>> readColumns(final Connection connection, final TableLocation location) {
         try {
             final DatabaseMetaData metaData = connection.getMetaData();
-            final String catalog = catalogOf(connection);
-            final String schema = schemaOf(connection);
-            final Map<String, Long> columns = readColumns(metaData, catalog, schema, tableName);
-            if (!columns.isEmpty()) {
-                return Optional.of(columns);
-            }
-            final Map<String, Long> fallback = readColumns(metaData, null, null, tableName);
-            return fallback.isEmpty() ? Optional.empty() : Optional.of(fallback);
+            final Map<String, Long> columns = readColumns(metaData, location.catalog(), location.schema(), location.tableName());
+            return columns.isEmpty() ? Optional.empty() : Optional.of(columns);
         } catch (final SQLException e) {
-            log.debug("Unable to read the column metadata of table [{}]", tableName, e);
+            log.debug("Unable to read the column metadata of table [{}]", location.tableName(), e);
             return Optional.empty();
         }
     }
@@ -262,21 +276,22 @@ public class JdbcTokenSchemaInitializer implements InitializingBean {
         return columns;
     }
 
-    private static Set<String> readIndexes(final Connection connection, final String tableName) {
+    private static Set<String> readIndexes(final Connection connection, final TableLocation location) {
         final Set<String> indexes = new TreeSet<>();
         try {
             final DatabaseMetaData metaData = connection.getMetaData();
-            final String catalog = catalogOf(connection);
-            final String schema = schemaOf(connection);
-            collectIndexes(metaData, catalog, schema, tableName, indexes);
-            if (indexes.isEmpty()) {
-                collectIndexes(metaData, null, null, tableName, indexes);
-            }
+            collectIndexes(metaData, location.catalog(), location.schema(), location.tableName(), indexes);
         } catch (final SQLException e) {
-            log.debug("Unable to read the index metadata of table [{}]", tableName, e);
+            log.debug("Unable to read the index metadata of table [{}]", location.tableName(), e);
             return Set.of();
         }
         return indexes;
+    }
+
+    private record MetadataScope(String catalog, String schema) {
+    }
+
+    private record TableLocation(String catalog, String schema, String tableName) {
     }
 
     private static void collectIndexes(final DatabaseMetaData metaData,

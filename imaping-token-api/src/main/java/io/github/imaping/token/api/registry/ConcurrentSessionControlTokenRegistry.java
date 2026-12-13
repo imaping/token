@@ -68,10 +68,10 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
     }
 
     private void enforceLimit(final String principalId, final int maxSessions) throws Exception {
-        // 以 principal 维度的会话集合作为输入,避免在数据库/远端存储上执行全量扫描;
-        // predicate 仍然执行一次,保证与 enabledTokenTypes、过期等语义保持一致.
+        // 以 principal 维度的有效 Token 集合作为输入,避免在数据库/远端存储上执行全量扫描;
+        // 使用 getTokensFor 而非仅限 TimeoutAccessToken 的 getSessionsFor,保证自定义 enabledTokenTypes 语义一致.
         final Predicate<Token> predicate = controlledSessionPredicate(principalId);
-        try (Stream<? extends Token> sessions = delegate.getSessionsFor(principalId)) {
+        try (Stream<? extends Token> sessions = delegate.getTokensFor(principalId)) {
             final List<Token> activeSessions = sessions
                     .filter(predicate)
                     .sorted(SESSION_ORDER)
@@ -212,6 +212,11 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
     @Override
     public long countSessionsFor(final String principalId) {
         return delegate.countSessionsFor(principalId);
+    }
+
+    @Override
+    public Stream<? extends Token> getTokensFor(final String principalId) {
+        return delegate.getTokensFor(principalId);
     }
 
     @Override

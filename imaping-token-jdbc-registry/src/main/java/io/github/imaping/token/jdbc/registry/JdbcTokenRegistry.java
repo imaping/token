@@ -9,10 +9,15 @@ import io.github.imaping.token.api.model.Token;
 import io.github.imaping.token.api.registry.AbstractTokenRegistry;
 import io.github.imaping.token.configuration.model.token.JdbcTokenRegistryProperties;
 import io.github.imaping.token.jdbc.registry.dialect.JdbcTokenDialectResolver;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.NestedTransactionNotSupportedException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -51,7 +56,6 @@ import java.util.stream.StreamSupport;
  * @since 0.0.1
  */
 @Slf4j
-@RequiredArgsConstructor
 public class JdbcTokenRegistry extends AbstractTokenRegistry {
 
     /**
@@ -70,14 +74,32 @@ public class JdbcTokenRegistry extends AbstractTokenRegistry {
 
     private final JdbcTokenDialectResolver dialectResolver;
 
+    private final TransactionTemplate nestedInsertTransactionTemplate;
+
+    public JdbcTokenRegistry(final TokenRegistryMapper tokenRegistryMapper,
+                             final JdbcTokenRegistryProperties properties,
+                             final JdbcTokenDialectResolver dialectResolver) {
+        this(tokenRegistryMapper, properties, dialectResolver, null);
+    }
+
+    public JdbcTokenRegistry(final TokenRegistryMapper tokenRegistryMapper,
+                             final JdbcTokenRegistryProperties properties,
+                             final JdbcTokenDialectResolver dialectResolver,
+                             final PlatformTransactionManager transactionManager) {
+        this.tokenRegistryMapper = tokenRegistryMapper;
+        this.properties = properties;
+        this.dialectResolver = dialectResolver;
+        this.nestedInsertTransactionTemplate = createNestedTransactionTemplate(transactionManager);
+    }
+
     @Override
     protected void addTokentInternal(final Token token) {
-        storeToken(token);
+        insertOrUpdateToken(token);
     }
 
     @Override
     public Token updateToken(final Token token) {
-        storeToken(token);
+        updateOrInsertToken(token);
         return token;
     }
 
@@ -159,13 +181,26 @@ public class JdbcTokenRegistry extends AbstractTokenRegistry {
     }
 
     @Override
+    public Stream<? extends Token> getTokensFor(final String principalId) {
+        if (StringUtils.isBlank(principalId)) {
+            return Stream.empty();
+        }
+        return selectTokensFor(principalId, false).stream()
+                .map(JdbcTokenEntity::getPayload)
+                .filter(Objects::nonNull)
+                .filter(token -> !token.isExpired())
+                .filter(token -> principalId.equals(getPrincipalIdFrom(token)));
+    }
+
+    @Override
     public Stream<? extends Token> getSessionsFor(final String principalId) {
         if (StringUtils.isBlank(principalId)) {
             return Stream.empty();
         }
-        return selectSessions(principalId).stream()
+        return selectTokensFor(principalId, true).stream()
                 .map(JdbcTokenEntity::getPayload)
                 .filter(Objects::nonNull)
+                .filter(TimeoutAccessToken.class::isInstance)
                 .filter(token -> !token.isExpired())
                 .filter(token -> principalId.equals(getPrincipalIdFrom(token)));
     }
@@ -234,53 +269,156 @@ public class JdbcTokenRegistry extends AbstractTokenRegistry {
         return tokenRegistryMapper.deleteByIds(expiredIds);
     }
 
-    private void storeToken(final Token token) {
+    /**
+     * 按 {@code expiration_time} 索引游标分批删除所有已过期 Token,供 {@link JdbcTokenRegistryCleaner} 使用.
+     *
+     * <p>通过 {@code (expiration_time, id)} 键集游标向后推进,即使存在少量时间已到但语义尚未过期的行,
+     * 也不会卡住或提前中断后续过期行的清理.</p>
+     *
+     * @param batchSize 单批上限
+     * @return 实际删除条数
+     */
+    public int deleteExpiredByTime(final int batchSize) {
+        final int limit = Math.max(1, batchSize);
+        final LocalDateTime cutoff = now();
+        LocalDateTime lastExpirationTime = null;
+        String lastId = null;
+        int totalDeleted = 0;
+        while (true) {
+            final LambdaQueryWrapper<JdbcTokenEntity> wrapper = new LambdaQueryWrapper<JdbcTokenEntity>()
+                    .select(JdbcTokenEntity::getId, JdbcTokenEntity::getExpirationTime, JdbcTokenEntity::getPayload)
+                    .isNotNull(JdbcTokenEntity::getExpirationTime)
+                    .lt(JdbcTokenEntity::getExpirationTime, cutoff);
+            if (lastExpirationTime != null && lastId != null) {
+                final LocalDateTime cursorTime = lastExpirationTime;
+                final String cursorId = lastId;
+                wrapper.and(w -> w.gt(JdbcTokenEntity::getExpirationTime, cursorTime)
+                        .or(o -> o.eq(JdbcTokenEntity::getExpirationTime, cursorTime)
+                                .gt(JdbcTokenEntity::getId, cursorId)));
+            }
+            wrapper.orderByAsc(JdbcTokenEntity::getExpirationTime)
+                    .orderByAsc(JdbcTokenEntity::getId)
+                    .last(dialectResolver.limitClause(limit));
+            final List<JdbcTokenEntity> candidates = tokenRegistryMapper.selectList(wrapper);
+            if (candidates.isEmpty()) {
+                break;
+            }
+            final List<String> expiredIds = candidates.stream()
+                    .filter(entity -> entity.getPayload() == null || entity.getPayload().isExpired())
+                    .map(JdbcTokenEntity::getId)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toList());
+            if (!expiredIds.isEmpty()) {
+                totalDeleted += tokenRegistryMapper.deleteByIds(expiredIds);
+            } else {
+                log.debug("Found [{}] expiration candidates but none of them is expired by token semantics", candidates.size());
+            }
+            if (candidates.size() < limit) {
+                break;
+            }
+            final JdbcTokenEntity tail = candidates.get(candidates.size() - 1);
+            lastExpirationTime = tail.getExpirationTime();
+            lastId = tail.getId();
+            if (lastExpirationTime == null || lastId == null) {
+                break;
+            }
+        }
+        return totalDeleted;
+    }
+
+    private void insertOrUpdateToken(final Token token) {
+        final JdbcTokenEntity entity = toEntity(token);
+        try {
+            insertWithSavepoint(entity);
+        } catch (final DuplicateKeyException e) {
+            log.debug("Token [{}] already exists, falling back to update", token.getId());
+            tokenRegistryMapper.updateById(entity);
+        }
+    }
+
+    private void updateOrInsertToken(final Token token) {
         final JdbcTokenEntity entity = toEntity(token);
         final int updated = tokenRegistryMapper.updateById(entity);
         if (updated > 0) {
             return;
         }
         try {
-            tokenRegistryMapper.insert(entity);
+            insertWithSavepoint(entity);
         } catch (final DuplicateKeyException e) {
             log.debug("Token [{}] was inserted concurrently, falling back to update", token.getId());
             tokenRegistryMapper.updateById(entity);
         }
     }
 
-    private List<JdbcTokenEntity> selectSessions(final String principalId) {
-        return tokenRegistryMapper.selectList(new LambdaQueryWrapper<JdbcTokenEntity>()
+    /**
+     * 在外层活跃事务中通过嵌套保存点 (SAVEPOINT) 执行插入,
+     * 防止 PostgreSQL 在唯一键冲突后把整个外层事务标记为 aborted (25P02).
+     * 若当前事务管理器不支持嵌套保存点 (例如 JPA/JTA),则降级为直接插入.
+     */
+    private void insertWithSavepoint(final JdbcTokenEntity entity) {
+        if (nestedInsertTransactionTemplate != null && TransactionSynchronizationManager.isActualTransactionActive()) {
+            try {
+                nestedInsertTransactionTemplate.executeWithoutResult(status -> tokenRegistryMapper.insert(entity));
+                return;
+            } catch (final NestedTransactionNotSupportedException e) {
+                log.debug("Nested savepoint is not supported by the active transaction manager; falling back to direct insert", e);
+            }
+        }
+        tokenRegistryMapper.insert(entity);
+    }
+
+    private static TransactionTemplate createNestedTransactionTemplate(final PlatformTransactionManager transactionManager) {
+        if (transactionManager == null) {
+            return null;
+        }
+        if (transactionManager instanceof AbstractPlatformTransactionManager abstractManager
+                && !abstractManager.isNestedTransactionAllowed()) {
+            return null;
+        }
+        final TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        return template;
+    }
+
+    private List<JdbcTokenEntity> selectTokensFor(final String principalId, final boolean sessionsOnly) {
+        final LambdaQueryWrapper<JdbcTokenEntity> wrapper = new LambdaQueryWrapper<JdbcTokenEntity>()
                 .select(JdbcTokenEntity::getId, JdbcTokenEntity::getPayload)
-                .eq(JdbcTokenEntity::getPrincipalId, principalId)
-                .and(w -> w.isNull(JdbcTokenEntity::getExpirationTime)
-                        .or(o -> o.gt(JdbcTokenEntity::getExpirationTime, now()))));
+                .eq(JdbcTokenEntity::getPrincipalId, principalId);
+        if (sessionsOnly) {
+            wrapper.eq(JdbcTokenEntity::getSessionFlag, SESSION_FLAG);
+        }
+        wrapper.and(w -> w.isNull(JdbcTokenEntity::getExpirationTime)
+                .or(o -> o.gt(JdbcTokenEntity::getExpirationTime, now())));
+        return tokenRegistryMapper.selectList(wrapper);
     }
 
     /**
-     * 全量语义复核:扫描全部 Token,删除 Token 自身判定为过期的行.
+     * 全量语义复核:按主键游标分批扫描全部行,删除 Token 自身判定为过期或载荷损坏的行.
      *
-     * <p>用于捕获“按 {@code expiration_time} 尚未到期、但已被显式标记过期”的行,
-     * 由清理器按固定周期触发,避免每次清理都全表扫描.</p>
+     * <p>用于捕获“按 {@code expiration_time} 尚未到期、但已被显式标记过期”以及无法反序列化的行,
+     * 扫描过程中按 {@code batchSize} 边扫边删,保持常数内存占用.</p>
      *
      * @param batchSize 单批删除大小
      * @return 实际删除条数
      */
     public int deleteExpiredBySemantics(final int batchSize) {
         final int limit = Math.max(1, batchSize);
-        final List<String> expiredIds = new ArrayList<>();
-        try (Stream<? extends Token> tokens = stream()) {
-            tokens.filter(Token::isExpired)
-                    .map(Token::getId)
-                    .filter(Objects::nonNull)
-                    .forEach(expiredIds::add);
-        }
-        if (expiredIds.isEmpty()) {
-            return 0;
-        }
+        final List<String> expiredBatch = new ArrayList<>(limit);
+        final TokenBatchIterator iterator = new TokenBatchIterator();
         int deleted = 0;
-        for (int start = 0; start < expiredIds.size(); start += limit) {
-            final List<String> batch = expiredIds.subList(start, Math.min(start + limit, expiredIds.size()));
-            deleted += tokenRegistryMapper.deleteByIds(List.copyOf(batch));
+        while (iterator.hasNext()) {
+            final JdbcTokenEntity entity = iterator.next();
+            final Token payload = entity.getPayload();
+            if ((payload == null || payload.isExpired()) && entity.getId() != null) {
+                expiredBatch.add(entity.getId());
+                if (expiredBatch.size() >= limit) {
+                    deleted += tokenRegistryMapper.deleteByIds(List.copyOf(expiredBatch));
+                    expiredBatch.clear();
+                }
+            }
+        }
+        if (!expiredBatch.isEmpty()) {
+            deleted += tokenRegistryMapper.deleteByIds(List.copyOf(expiredBatch));
         }
         return deleted;
     }
@@ -331,13 +469,14 @@ public class JdbcTokenRegistry extends AbstractTokenRegistry {
     private JdbcTokenEntity toEntity(final Token token) {
         final String principalId = StringUtils.trimToNull(getPrincipalIdFrom(token));
         final LocalDateTime creationTime = toUtc(token.getCreationTime());
+        final LocalDateTime lastUsedTime = toUtc(token.getLastTimeUsed());
         return new JdbcTokenEntity()
                 .setId(token.getId())
                 .setTokenType(token.getClass().getName())
                 .setPrincipalId(principalId)
                 .setCreationTime(creationTime)
-                .setExpirationTime(resolveExpirationTime(token, creationTime))
-                .setLastUsedTime(toUtc(token.getLastTimeUsed()))
+                .setExpirationTime(resolveExpirationTime(token, creationTime, lastUsedTime))
+                .setLastUsedTime(lastUsedTime)
                 .setSessionFlag(token instanceof TimeoutAccessToken ? SESSION_FLAG : NON_SESSION_FLAG)
                 .setAccessTokenId(resolveAccessTokenId(token))
                 .setPayload(token);
@@ -349,19 +488,26 @@ public class JdbcTokenRegistry extends AbstractTokenRegistry {
                 : null;
     }
 
-    private static LocalDateTime resolveExpirationTime(final Token token, final LocalDateTime creationTime) {
+    private static LocalDateTime resolveExpirationTime(final Token token,
+                                                       final LocalDateTime creationTime,
+                                                       final LocalDateTime lastUsedTime) {
         final ExpirationPolicy policy = token.getExpirationPolicy();
-        if (policy == null || creationTime == null) {
+        if (policy == null) {
             return null;
         }
-        final long timeout = timeoutOf(policy);
-        return timeout <= 0 ? null : creationTime.plusSeconds(timeout);
-    }
-
-    private static long timeoutOf(final ExpirationPolicy policy) {
         final long timeToLive = nonNegative(policy.getTimeToLive());
         final long timeToIdle = nonNegative(policy.getTimeToIdle());
-        return timeToLive > 0 && timeToIdle > 0 ? Math.min(timeToLive, timeToIdle) : Math.max(timeToLive, timeToIdle);
+        final LocalDateTime ttlExpiry = timeToLive > 0 && creationTime != null
+                ? creationTime.plusSeconds(timeToLive)
+                : null;
+        final LocalDateTime idleBase = lastUsedTime != null ? lastUsedTime : creationTime;
+        final LocalDateTime idleExpiry = timeToIdle > 0 && idleBase != null
+                ? idleBase.plusSeconds(timeToIdle)
+                : null;
+        if (ttlExpiry != null && idleExpiry != null) {
+            return ttlExpiry.isBefore(idleExpiry) ? ttlExpiry : idleExpiry;
+        }
+        return ttlExpiry != null ? ttlExpiry : idleExpiry;
     }
 
     private static long nonNegative(final Long value) {

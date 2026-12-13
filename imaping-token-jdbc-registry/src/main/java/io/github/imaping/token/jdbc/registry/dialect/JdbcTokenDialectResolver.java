@@ -51,21 +51,33 @@ public class JdbcTokenDialectResolver {
     private final AtomicBoolean fallbackWarned = new AtomicBoolean();
 
     /**
-     * 解析当前数据源的方言,识别失败即抛异常.
+     * 解析当前数据源的方言,识别失败即抛异常并保留原始错误原因.
      *
      * @return 方言
-     * @throws IllegalStateException 数据库不受支持、配置值非法的方言或元信息读取失败
+     * @throws IllegalStateException 数据库不受支持、配置值非法或元信息读取失败
      */
     public TokenRegistryDialect resolve() {
-        return resolveQuietly().orElseThrow(() -> new IllegalStateException(
-                "Unsupported database for the token registry. Supported dialects are ["
-                        + TokenRegistryDialect.supportedIds() + "]; set imaping.token.registry.jdbc.dialect to one of them "
-                        + "to declare the dialect explicitly, or set imaping.token.registry.jdbc.schema-initialization "
-                        + "to NONE if the table is managed outside of this module."));
+        final Optional<TokenRegistryDialect> cached = resolution.get();
+        if (cached != null && cached.isPresent()) {
+            return cached.get();
+        }
+        try {
+            final TokenRegistryDialect dialect = detect();
+            cache(Optional.of(dialect));
+            return dialect;
+        } catch (final RuntimeException e) {
+            if (!isTransientFailure(e)) {
+                cache(Optional.empty());
+            }
+            throw e;
+        }
     }
 
     /**
      * 解析当前数据源的方言,识别失败时返回空,并只告警一次.
+     *
+     * <p>若失败原因为瞬时数据库访问异常 ({@link SQLException}),不永久缓存失败结果,
+     * 以便数据库恢复后能够重新识别方言.</p>
      *
      * @return 方言
      */
@@ -84,9 +96,18 @@ public class JdbcTokenDialectResolver {
                         + "falling back to the generic LIMIT clause. Cause: {}", e.getMessage());
                 log.debug("Database dialect resolution failure", e);
             }
-            return cache(Optional.empty());
+            return isTransientFailure(e) ? Optional.empty() : cache(Optional.empty());
         }
         return cache(resolved);
+    }
+
+    private static boolean isTransientFailure(final Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            if (current instanceof SQLException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

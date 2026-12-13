@@ -186,10 +186,19 @@ public interface TokenRegistry {
      * @param principalId the principal id
      * @return the sessions for
      */
-    default Stream<? extends Token> getSessionsFor(final String principalId) {
-        return getTokens(token -> token instanceof TimeoutAccessToken
+    default Stream<? extends Token> getTokensFor(final String principalId) {
+        if (principalId == null || principalId.isBlank()) {
+            return Stream.empty();
+        }
+        return getTokens(token -> token instanceof AuthenticationAwareToken authToken
                 && !token.isExpired()
-                && ((AuthenticationAwareToken) token).getAuthentication().getPrincipal().getId().equals(principalId));
+                && authToken.getAuthentication() != null
+                && authToken.getAuthentication().getPrincipal() != null
+                && principalId.equals(authToken.getAuthentication().getPrincipal().getId()));
+    }
+
+    default Stream<? extends Token> getSessionsFor(final String principalId) {
+        return getTokensFor(principalId).filter(TimeoutAccessToken.class::isInstance);
     }
 }
 
