@@ -29,6 +29,7 @@ imaping-token 采用多模块 Maven 项目结构,共包含 6 个核心模块:
 | **imaping-token-core** | 用户信息和安全上下文管理 | ✅ | `BaseUserInfo`, `SecurityContextUtil` |
 | **imaping-token-api** | Token 管理核心 API 和实现 | ✅ | `Token`, `TokenRegistry`, `TokenFactory` |
 | **imaping-token-redis-registry** | 基于 Redis 的 Token 存储实现 | ✅ | `RedisTokenRegistry` |
+| **imaping-token-jdbc-registry** | 基于关系型数据库 (MyBatis-Plus) 的 Token 存储实现 | ✅ | `JdbcTokenRegistry` |
 | **imaping-token-resource-client** | Spring Security 集成 | ✅ | `TokenAuthenticationFilter` |
 
 ### 1.2 模块依赖关系
@@ -54,6 +55,10 @@ imaping-token-parent
 │   ├── ← imaping-token-api
 │   └── [Redis 存储实现]
 │
+├── imaping-token-jdbc-registry
+│   ├── ← imaping-token-api
+│   └── [数据库存储实现 (MyBatis-Plus)]
+│
 └── imaping-token-resource-client
     ├── ← imaping-token-api
     └── [Spring Security 集成]
@@ -65,7 +70,8 @@ imaping-token-parent
 3. `imaping-token-core`
 4. `imaping-token-api`
 5. `imaping-token-redis-registry`
-6. `imaping-token-resource-client`
+6. `imaping-token-jdbc-registry`
+7. `imaping-token-resource-client`
 
 ### 1.3 模块详细说明
 
@@ -135,7 +141,45 @@ imaping.token:index:token:{tokenId}
 imaping.token:principal:{principalId}
 ```
 
-#### 1.3.6 imaping-token-resource-client
+#### 1.3.6 imaping-token-jdbc-registry
+
+**职责**: 基于关系型数据库 (MyBatis-Plus) 的 Token 存储实现
+
+**核心类**:
+- `JdbcTokenRegistry` - 数据库注册表实现
+- `JdbcTokenRegistryCleaner` - 按批删除过期 Token,并按周期做全量语义复核
+- `TokenRegistryMapper` / `JdbcTokenEntity` - 单表 CRUD 与实体映射
+- `TokenJsonTypeHandler` / `TokenPayloadCodec` - Token 载荷的 JSON 读写
+- `TokenRegistryDialect` / `JdbcTokenDialectResolver` - 方言枚举(PostgreSQL / MariaDB / MySQL)与方言识别
+- `JdbcTokenSchemaInitializer` - 判定 `imaping_token` 是否需要创建,并执行方言建表脚本或做结构校验
+
+**条件激活**:
+```yaml
+imaping.token.registry.jdbc.enabled: true   # 默认 false,且需存在 DataSource
+imaping.token.registry.jdbc.dialect: auto   # auto 自动识别,或 postgresql / mariadb / mysql
+imaping.token.registry.jdbc.schema-initialization: CREATE  # CREATE / VALIDATE / NONE
+```
+
+**多数据库与建表判定** (参考 CAS 的方言 + 脚本策略):
+- 方言识别顺序:显式配置 > `DatabaseMetaData` 产品名/版本自动识别;`MySQL` 驱动连接 MariaDB 时按版本号中的 `MariaDB` 归类为 MariaDB
+- `schema-initialization=CREATE`(默认):`imaping_token` 不存在时按方言执行幂等建表脚本;已存在则只做列/索引校验,不改结构
+- `schema-initialization=VALIDATE`:表缺失即启动失败,提示应执行的脚本,适配由 DBA / Flyway 管理表结构的场景
+- `schema-initialization=NONE`:不访问表结构,适配运行账号无 DDL 权限的场景
+- 未识别的数据库在需要执行 DDL 时启动失败并提示可配置的方言;日常读写则回退到通用 `LIMIT` 并告警一次
+
+**表结构** (表名固定为 `imaping_token`):
+```
+id               主键
+payload          Token JSON 载荷
+token_type       Token 实现类全限定名
+principal_id     令牌主体 (索引)
+expiration_time  过期时间 (索引,用于清理)
+session_flag     是否会话类 Token (索引,用于会话统计)
+access_token_id  关联的 access token (仅 refresh token,索引,用于反向吊销)
+creation_time / last_used_time
+```
+
+#### 1.3.7 imaping-token-resource-client
 
 **职责**: Spring Security 集成和 Token 认证
 
@@ -258,10 +302,15 @@ TokenRegistry (接口)
                │    ├── 场景: 单机应用
                │    └── 特性: 带缓存优化
                │
-               └─── RedisTokenRegistry
-                    ├── 存储: Redis
-                    ├── 场景: 分布式应用
-                    └── 特性: 持久化、集群共享、TTL 自动过期
+               ├─── RedisTokenRegistry
+               │    ├── 存储: Redis
+               │    ├── 场景: 分布式应用
+               │    └── 特性: 持久化、集群共享、TTL 自动过期
+               │
+               └─── JdbcTokenRegistry
+                    ├── 存储: 关系型数据库 (MyBatis-Plus)
+                    ├── 场景: 希望统一使用数据库、需要与业务同事务
+                    └── 特性: JSON 载荷 + 冗余索引列、批删清理
 ```
 
 **对比表**:
@@ -271,11 +320,13 @@ TokenRegistry (接口)
 | DefaultTokenRegistry | ConcurrentHashMap | 单机应用、开发环境 | ❌ | ❌ | ❌ |
 | CachingTokenRegistry | Caffeine 缓存 | 单机应用 | ❌ | ❌ | ✅ |
 | RedisTokenRegistry | Redis | 分布式应用、生产环境 | ✅ | ✅ | ✅ |
+| JdbcTokenRegistry | 关系型数据库 | 统一存储、需与业务同事务 | ✅ | ✅ (依赖数据库) | ❌ (依赖清理器) |
 
 **关键源文件**:
 - [`TokenRegistry`](imaping-token-api/src/main/java/com/imaping/token/api/registry/TokenRegistry.java:1)
 - [`DefaultTokenRegistry`](imaping-token-api/src/main/java/com/imaping/token/api/registry/DefaultTokenRegistry.java:1)
 - [`RedisTokenRegistry`](imaping-token-redis-registry/src/main/java/com/imaping/token/redis/registry/RedisTokenRegistry.java:1)
+- [`JdbcTokenRegistry`](imaping-token-jdbc-registry/src/main/java/io/github/imaping/token/jdbc/registry/JdbcTokenRegistry.java:1)
 
 ### 2.4 TokenFactory 工厂
 

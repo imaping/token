@@ -49,6 +49,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <org.spring.boot.version>3.5.6</org.spring.boot.version>
+        <mybatis-plus.version>3.5.19</mybatis-plus.version>
         <flatten-maven-plugin.version>1.7.3</flatten-maven-plugin.version>
         <maven-source-plugin.version>3.3.1</maven-source-plugin.version>
         <maven-javadoc-plugin.version>3.12.0</maven-javadoc-plugin.version>
@@ -60,6 +61,11 @@
     </properties>
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>com.baomidou</groupId>
+                <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+                <version>${mybatis-plus.version}</version>
+            </dependency>
             <dependency>
                 <groupId>io.github.imaping</groupId>
                 <artifactId>imaping-token-configuration-model</artifactId>
@@ -78,6 +84,11 @@
             <dependency>
                 <groupId>io.github.imaping</groupId>
                 <artifactId>imaping-token-redis-registry</artifactId>
+                <version>${revision}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.imaping</groupId>
+                <artifactId>imaping-token-jdbc-registry</artifactId>
                 <version>${revision}</version>
             </dependency>
             <dependency>

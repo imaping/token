@@ -44,5 +44,11 @@ public class TokenRegistryProperties {
      */
     @NestedConfigurationProperty
     private RedisTokenRegistryProperties redis = new RedisTokenRegistryProperties();
+
+    /**
+     * 关系型数据库 (JDBC) registry settings.
+     */
+    @NestedConfigurationProperty
+    private JdbcTokenRegistryProperties jdbc = new JdbcTokenRegistryProperties();
 }
 

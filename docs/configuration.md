@@ -14,8 +14,9 @@
   - [3.1 注册表核心配置](#31-注册表核心配置)
   - [3.2 内存注册表配置](#32-内存注册表配置)
   - [3.3 Redis 注册表配置](#33-redis-注册表配置)
-  - [3.4 并发会话控制配置](#34-并发会话控制配置)
-  - [3.5 注册表清理器配置](#35-注册表清理器配置)
+  - [3.4 数据库 (JDBC) 注册表配置](#34-数据库-jdbc-注册表配置)
+  - [3.5 并发会话控制配置](#35-并发会话控制配置)
+  - [3.6 注册表清理器配置](#36-注册表清理器配置)
 - [4. 访问令牌配置](#4-访问令牌配置)
 - [5. Refresh Token 配置](#5-refresh-token-配置)
 - [6. 调度配置](#6-调度配置)
@@ -245,7 +246,82 @@ spring:
       password: ${REDIS_PASSWORD}  # 从环境变量读取密码
 ```
 
-### 3.4 并发会话控制配置
+### 3.4 数据库 (JDBC) 注册表配置
+
+数据库注册表 (`imaping-token-jdbc-registry`) 使用 MyBatis-Plus 将 Token 存储在关系型数据库,默认**关闭**,引入依赖不会改变既有存储行为。
+
+| 配置项 | 类型 | 默认值 | 说明 | 示例 |
+|--------|------|--------|------|------|
+| `imaping.token.registry.jdbc.enabled` | `boolean` | `false` | 是否启用数据库注册表。必须显式开启,且需要应用中存在 `DataSource` | `true` |
+| `imaping.token.registry.jdbc.dialect` | `string` | `auto` | 数据库方言:`auto` 按 JDBC 元数据自动识别,也可显式指定 `postgresql` / `mariadb` / `mysql` | `postgresql` |
+| `imaping.token.registry.jdbc.schema-initialization` | `enum` | `CREATE` | 建表策略:`CREATE` 表缺失时按方言建表,`VALIDATE` 只校验且表缺失即启动失败,`NONE` 完全不接触表结构 | `VALIDATE` |
+| `imaping.token.registry.jdbc.batchSize` | `int` | `500` | 单批读取/删除行数,用于游标分批扫描与批量删除 | `1000` |
+| `imaping.token.registry.jdbc.fullScanInterval` | `int` | `60` | 清理器每执行 N 次后做一次全量语义复核;`0` 表示不复核 | `10` |
+
+**配置说明:**
+
+- 表名固定为 `imaping_token`;建表脚本按方言区分,见模块内 `db/token-registry-postgresql.sql`、`db/token-registry-mariadb.sql` 与 `db/token-registry-mysql.sql`
+- **多数据库**:已支持 PostgreSQL / MariaDB / MySQL;新增数据库只需在 `TokenRegistryDialect` 增加常量、补充建表脚本,必要时覆盖限量语法
+- **是否需要建表由模块判断**:`schema-initialization=CREATE`(默认)时,启动阶段通过 `DatabaseMetaData` 检查 `imaping_token` 是否存在,缺失则按识别到的方言执行幂等建表脚本;已存在的表只做列与索引校验,不会修改已有结构
+- 结构校验失败(缺列、`payload` 列过短、缺索引)只输出 `WARN` 并给出脚本位置,不会静默改表;需要变更既有表结构时,请重建表或手工执行 DDL
+- 存储模型为“JSON 载荷 + 冗余索引列”:`payload` 保存完整 Token,`principal_id` / `session_flag` / `access_token_id` / `expiration_time` 用于索引筛选
+- `access_token_id` 仅存于 refresh token 行,用于“踢出会话”时由 access token 反查并一并吊销 refresh token
+- 所有时间列以 **UTC** 存储
+- `imaping.token.registry.jdbc.enabled=true` 与 `imaping.token.registry.redis.enabled=true` **不能同时生效**,同时为 `true` 时启动直接失败
+- 全量读取 (`stream()` / `getTokens()`) 按主键游标分批查询,不截断结果;分批大小由 `batchSize` 控制
+- 清理器主流程按 `expiration_time` 索引批删,并按 `fullScanInterval` 周期性全量复核“非时间原因过期”的 Token
+- 限量查询的 `LIMIT` 片段由方言提供,已覆盖 PostgreSQL / MariaDB / MySQL;未识别方言时回退为通用 `LIMIT` 并告警一次
+- 未纳入方言枚举的数据库(如 H2、Oracle、SQL Server)当前不提供建表脚本:请显式设置 `dialect` 为兼容取值并自行建表,或将 `schema-initialization` 设为 `NONE`
+
+**示例:**
+```yaml
+imaping:
+  token:
+    registry:
+      redis:
+        enabled: false          # 必须显式关闭 Redis 注册表
+      jdbc:
+        enabled: true
+        dialect: auto            # 或显式指定 postgresql / mariadb / mysql
+        schema-initialization: CREATE   # 表缺失时自动建表
+        batchSize: 1000
+        fullScanInterval: 10
+
+spring:
+  datasource:
+    url: jdbc:postgresql://pg.example.com:5432/sso
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+```
+
+驱动依赖(二选一,由使用方自行引入):
+```xml
+<!-- PostgreSQL -->
+<dependency>
+    <groupId>org.postgresql</groupId>
+    <artifactId>postgresql</artifactId>
+</dependency>
+
+<!-- MariaDB -->
+<dependency>
+    <groupId>org.mariadb.jdbc</groupId>
+    <artifactId>mariadb-java-client</artifactId>
+</dependency>
+```
+
+**使用场景:**
+
+- **不希望引入 Redis**: 数据库已是既有中间件,可直接承载会话
+- **需要与会务数据同事务**: 例如改密码、封号时同时吊销 Token
+- **需要审计与 SQL 查询**: 在线会话、历史登录可以直接查询数据库
+
+**性能注意:**
+
+- 鉴权链路在每次请求都会按主键查询/更新 Token,数据库连接池与 IO 将成为瓶颈
+- 若每次请求都更新 `lastTimeUsed`,写放大明显,建议评估后在调用侧降低刷新频率
+- 高并发网关场景推荐仍以 Redis 为主存储,数据库仅做审计镜像
+
+### 3.5 并发会话控制配置
 
 并发会话控制用于限制同一账号在同一时刻允许存在的 Token 会话数量。该能力在 `TokenRegistry.addToken(...)` 写入前执行,属于框架级能力,不需要业务侧单独调用额外服务。
 
@@ -298,7 +374,7 @@ imaping:
               - TimeoutAccessToken
 ```
 
-### 3.5 注册表清理器配置
+### 3.6 注册表清理器配置
 
 注册表清理器 (TokenRegistryCleaner) 负责定期清理过期的 Token。
 
@@ -413,6 +489,7 @@ imaping:
 |--------|------|--------|------|------|
 | `imaping.token.accessToken.timeToKillInSeconds` | `String` (Duration) | `"PT2H"` | Token 过期时间 (ISO-8601 格式)。Token 创建后多久过期 | `"PT4H"` |
 | `imaping.token.accessToken.createAsJwt` | `boolean` | `false` | 是否将 AccessToken 编码为 JWT 字符串 | `true` |
+| `imaping.token.accessToken.usageWriteInterval` | `Duration` | `30s` (ISO-8601 `PT30S`) | 资源鉴权时写回 Token 使用状态的最小间隔;`PT0S` 表示每次鉴权都写回 | `PT5M` |
 | `imaping.token.accessToken.jwt.issuer` | `String` | `"imaping-token"` | JWT `iss` 声明 | `"my-auth-server"` |
 | `imaping.token.accessToken.jwt.audience` | `String` | `"imaping-token-resource"` | JWT `aud` 声明 | `"my-api"` |
 | `imaping.token.accessToken.jwt.secret` | `String` | 内置开发密钥 | HS256 签名密钥,生产环境必须覆盖 | `"replace-with-strong-secret"` |
@@ -431,6 +508,11 @@ imaping:
   - `true`: AccessToken 返回为签名后的 JWT 字符串
   - 当前实现会保留服务端注册表记录,用于注销、会话管理和 refresh token 续签
   - JWT 模式下客户端看到的是 JWT,服务端内部仍以注册表 tokenId 作为会话主键
+
+- **usageWriteInterval**:
+  - 资源服务每次校验 AccessToken 都会更新使用次数与最后使用时间;该配置控制写回注册表的最小间隔,避免“每请求一次写”
+  - 内存/Redis 下影响很小,但数据库注册表下写放大明显,建议保持默认 `30s` 或更大
+  - 代价: `TimeoutAccessToken` 的滑动过期判定最多延后一个间隔
 
 - **jwt.\***:
   - `issuer` / `audience`: 用于生成和校验标准 JWT 声明
@@ -533,7 +615,7 @@ imaping:
 | `imaping.token.registry.cleaner.schedule.repeatInterval` | `String` (Duration) | `"PT2M"` | 重复间隔 | `"PT5M"` |
 | `imaping.token.registry.cleaner.schedule.enabledOnHost` | `String` (Regex) | `".*"` | 主机名匹配模式 | `"node-.*"` |
 
-详细说明请参见 [3.5 注册表清理器配置](#35-注册表清理器配置)。
+详细说明请参见 [3.6 注册表清理器配置](#36-注册表清理器配置)。
 
 ---
 

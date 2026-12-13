@@ -156,6 +156,7 @@ imaping-token-parent
 ├── imaping-token-core                 # 核心用户上下文
 ├── imaping-token-api                  # Token API 核心
 ├── imaping-token-redis-registry       # Redis 存储实现
+├── imaping-token-jdbc-registry        # 数据库存储实现 (MyBatis-Plus · PostgreSQL / MariaDB / MySQL)
 └── imaping-token-resource-client      # Spring Security 集成
 ```
 
@@ -167,6 +168,7 @@ imaping-token-parent
 - **Spring Boot**: 3.5.6
 - **Spring Security**: 6.x
 - **Redis**: Spring Data Redis
+- **ORM**: MyBatis-Plus
 - **构建工具**: Maven
 
 详见: [架构文档 - 技术栈](architecture.md#2-技术栈)

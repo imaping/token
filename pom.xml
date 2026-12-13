@@ -15,6 +15,7 @@
         <module>imaping-token-core</module>
         <module>imaping-token-api</module>
         <module>imaping-token-redis-registry</module>
+        <module>imaping-token-jdbc-registry</module>
         <module>imaping-token-resource-client</module>
         <module>imaping-token-test</module>
     </modules>
