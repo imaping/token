@@ -112,7 +112,12 @@ public class RedisTokenRegistry extends AbstractTokenRegistry {
         }
         int deleted = 0;
         for (final Object member : members) {
-            deleted += deleteToken(String.valueOf(member));
+            try {
+                deleted += deleteToken(String.valueOf(member));
+            } catch (final Exception e) {
+                log.error("Failed to delete the refresh token [{}] of access token [{}]",
+                        member, normalizedAccessTokenId, e);
+            }
         }
         client.delete(accessKey);
         return deleted;
