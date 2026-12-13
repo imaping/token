@@ -54,7 +54,9 @@ public class TokenSecurityConfig {
 
     @Bean
     public TokenAuthenticationProvider tokenAuthenticationProvider() {
-        return new TokenAuthenticationProvider(tokenRegistry, accessTokenCodec);
+        return new TokenAuthenticationProvider(tokenRegistry,
+                accessTokenCodec,
+                properties.getAccessToken().getUsageWriteInterval());
     }
 
     @Bean

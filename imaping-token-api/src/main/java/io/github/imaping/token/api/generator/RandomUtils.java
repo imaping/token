@@ -15,10 +15,9 @@ import java.util.stream.IntStream;
 @UtilityClass
 public class RandomUtils {
     /**
-     * System property to indicate the algorithm
-     * used for random number generation.
+     * 系统属性名,用于指定随机数生成算法.未设置时使用 {@code NativePRNGNonBlocking}.
      */
-    public static final String SYSTEM_PROPERTY_SECURE_RANDOM_ALG = "CAS_SECURE_RANDOM_ALG";
+    public static final String SYSTEM_PROPERTY_SECURE_RANDOM_ALG = "imaping.token.secure-random.alg";
 
     private static final int HEX_HIGH_BITS_BITWISE_FLAG = 0x0f;
 

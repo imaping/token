@@ -16,12 +16,15 @@ import java.util.regex.Pattern;
 public interface BeanCondition {
 
     /**
-     * Always true bean condition.
+     * 恒为真的 Bean 条件.
+     *
+     * <p>仅作为占位条件使用,使调用方无需为空条件编写分支;property 名称本身不参与判断,
+     * 仅在缺失时视为满足.</p>
      *
      * @return the bean condition
      */
     static BeanCondition alwaysTrue() {
-        return on("cas.server.name").evenIfMissing();
+        return on("imaping.token.condition.always-true").evenIfMissing();
     }
 
     /**

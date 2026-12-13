@@ -15,7 +15,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
 
 /**
- * IMapping 主配置属性类.
+ * IMaping 主配置属性类.
  *
  * <p>绑定 {@code imaping.*} 配置项,由 Spring Boot 在应用启动时加载.</p>
  * <p>配置类仅在内存中使用,由 Spring 容器管理,无需序列化.</p>

@@ -1,5 +1,7 @@
 package io.github.imaping.token.resource.client.authentication;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.imaping.token.api.authentication.AuthenticationAwareToken;
 import io.github.imaping.token.api.authentication.DefaultBearerTokenAuthenticationToken;
 import io.github.imaping.token.api.authentication.DefaultTokenAuthentication;
@@ -11,7 +13,6 @@ import io.github.imaping.token.api.registry.TokenRegistry;
 import io.github.imaping.token.api.exception.TokenAuthenticationException;
 import io.github.imaping.token.api.exception.TokenError;
 import io.jsonwebtoken.JwtException;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.authentication.AuthenticationProvider;
@@ -23,12 +24,44 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.time.Duration;
 
-@RequiredArgsConstructor
 @Slf4j
 public class TokenAuthenticationProvider implements AuthenticationProvider {
+
+    /**
+     * 使用状态写回间隔的内存记录上限,避免长时间运行后无限增长.
+     */
+    private static final long MAX_USAGE_CACHE_SIZE = 100_000L;
+
+    /**
+     * 未显式配置时的默认写回间隔.
+     */
+    private static final Duration DEFAULT_USAGE_WRITE_INTERVAL = Duration.ofSeconds(30);
+
     private final TokenRegistry tokenRegistry;
     private final AccessTokenCodec accessTokenCodec;
+    private final Duration usageWriteInterval;
+    private final Cache<String, Long> usageWriteTimes;
+
+    public TokenAuthenticationProvider(final TokenRegistry tokenRegistry, final AccessTokenCodec accessTokenCodec) {
+        this(tokenRegistry, accessTokenCodec, DEFAULT_USAGE_WRITE_INTERVAL);
+    }
+
+    public TokenAuthenticationProvider(final TokenRegistry tokenRegistry,
+                                       final AccessTokenCodec accessTokenCodec,
+                                       final Duration usageWriteInterval) {
+        this.tokenRegistry = tokenRegistry;
+        this.accessTokenCodec = accessTokenCodec;
+        this.usageWriteInterval = usageWriteInterval == null ? Duration.ZERO : usageWriteInterval;
+        final Duration expireAfter = this.usageWriteInterval.isZero() || this.usageWriteInterval.isNegative()
+                ? Duration.ofMinutes(1)
+                : this.usageWriteInterval.multipliedBy(2);
+        this.usageWriteTimes = Caffeine.newBuilder()
+                .maximumSize(MAX_USAGE_CACHE_SIZE)
+                .expireAfterWrite(expireAfter)
+                .build();
+    }
 
     @Override
     public Authentication authenticate(Authentication authentication) throws AuthenticationException {
@@ -74,12 +107,31 @@ public class TokenAuthenticationProvider implements AuthenticationProvider {
             token.update();
             if (token.isExpired()) {
                 tokenRegistry.deleteToken(token.getId());
-            } else {
-                tokenRegistry.updateToken(token);
+                return;
             }
+            if (!shouldWriteUsage(token)) {
+                return;
+            }
+            tokenRegistry.updateToken(token);
         } catch (Exception e) {
             log.error("update token error", e);
         }
+    }
+
+    /**
+     * 判定是否需要把使用状态写回注册表.
+     *
+     * <p>资源鉴权是高频路径,每次都落库会造成明显的写放大 (数据库注册表尤其严重).
+     * 因此同一 Token 在 {@code imaping.token.access-token.usage-write-interval}
+     * 内只写回一次,代价是滑动过期的判定最多延后一个间隔.</p>
+     */
+    private boolean shouldWriteUsage(final Token token) {
+        if (usageWriteInterval.isZero() || usageWriteInterval.isNegative()) {
+            return true;
+        }
+        final long now = System.currentTimeMillis();
+        final Long previous = usageWriteTimes.asMap().put(token.getId(), now);
+        return previous == null || now - previous >= usageWriteInterval.toMillis();
     }
 
     @Override

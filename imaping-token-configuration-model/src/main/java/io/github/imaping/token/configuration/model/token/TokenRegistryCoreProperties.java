@@ -18,13 +18,11 @@ import lombok.experimental.Accessors;
 public class TokenRegistryCoreProperties {
 
     /**
-     * When set to true, registry operations will begin to support
-     * distributed locking for token operations. If the registry
-     * itself supports distributed locking, such as JDBC or Redis,
-     * then the lock implementation will defer to that option. Otherwise
-     * the default locking solution will be specific to a CAS server node,
-     * until replaced with a lock implementation or different locking option
-     * separate from the registry technology itself.
+     * 是否启用分布式锁.
+     *
+     * <p>设置为 {@code true} 时,注册表操作会尝试使用分布式锁保证多实例下的写入互斥.
+     * 若注册表本身已具备分布式锁能力（如 Redis、数据库行锁）,则优先使用该实现的锁;
+     * 否则默认锁仅在单个应用节点内生效,直到替换为分布式锁实现.</p>
      */
     private boolean enableLocking = true;
 }

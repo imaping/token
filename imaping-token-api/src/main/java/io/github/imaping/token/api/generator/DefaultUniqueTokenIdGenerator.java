@@ -75,12 +75,11 @@ public class DefaultUniqueTokenIdGenerator implements UniqueTokenIdGenerator {
     }
 
     /**
-     * Due to a bug in mod-auth-cas and possibly other clients in the way tokens are parsed,
-     * the token id body is sanitized to remove the character "_", replacing it with "-" instead.
-     * This might be revisited in the future and removed, once at least mod-auth-cas fixes
-     * the issue.
+     * 生成 token id.
      *
-     * @param prefix The prefix we want attached to the token.
+     * <p>id 主体中的下划线会被替换为 {@code -},以兼容部分客户端对 token 字符集的限制.</p>
+     *
+     * @param prefix 需要附加到 token id 的前缀
      * @return the token id
      */
     @Override

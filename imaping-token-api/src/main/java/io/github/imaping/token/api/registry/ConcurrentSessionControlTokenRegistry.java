@@ -68,8 +68,12 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
     }
 
     private void enforceLimit(final String principalId, final int maxSessions) throws Exception {
-        try (Stream<? extends Token> sessions = delegate.getTokens(controlledSessionPredicate(principalId))) {
+        // 以 principal 维度的会话集合作为输入,避免在数据库/远端存储上执行全量扫描;
+        // predicate 仍然执行一次,保证与 enabledTokenTypes、过期等语义保持一致.
+        final Predicate<Token> predicate = controlledSessionPredicate(principalId);
+        try (Stream<? extends Token> sessions = delegate.getSessionsFor(principalId)) {
             final List<Token> activeSessions = sessions
+                    .filter(predicate)
                     .sorted(SESSION_ORDER)
                     .collect(ArrayList::new, ArrayList::add, ArrayList::addAll);
 
@@ -103,6 +107,8 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
             log.info("Deleting existing session [{}] for principal [{}] due to concurrent session limit [{}]",
                     session.getId(), principalId, maxSessions);
             delegate.deleteToken(session);
+            // 会话被踢出时必须连同其 refresh token 一并吊销,否则旧会话仍可静默续签
+            delegate.deleteRefreshTokensFor(session.getId());
             sessionsToDelete--;
         }
     }
@@ -166,6 +172,11 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
     @Override
     public int deleteToken(final Token tokenId) throws Exception {
         return delegate.deleteToken(tokenId);
+    }
+
+    @Override
+    public int deleteRefreshTokensFor(final String accessTokenId) throws Exception {
+        return delegate.deleteRefreshTokensFor(accessTokenId);
     }
 
     @Override

@@ -25,13 +25,10 @@ public class SchedulingProperties {
     private boolean enabled = true;
 
     /**
-     * Overrides {@link SchedulingProperties#enabled} property value of true
-     * if this property does not match hostname of CAS server.
-     * This can be useful if deploying CAS with an image in a statefulset
-     * where all names are predictable but
-     * where having different configurations for different servers
-     * is hard. The value can be an exact hostname
-     * or a regular expression that will be used to match the hostname.
+     * 调度任务执行的主机白名单.
+     *
+     * <p>只有当应用所在主机名匹配该值时,才会在本节点上启用该调度任务;可填精确主机名
+     * 或正则表达式.适用于集群/容器化部署下只让指定节点执行清理任务的场景.</p>
      */
     private String enabledOnHost = ".*";
 

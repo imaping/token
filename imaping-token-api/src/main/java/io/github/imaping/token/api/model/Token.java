@@ -31,9 +31,12 @@ public interface Token extends Serializable, Comparable<Token>{
     int getCountOfUses();
 
     /**
-     * Gets prefix.
+     * Token 类型前缀.
      *
-     * @return the prefix
+     * <p>用于拼接 token id (如 {@code RT-xxx}),并标识 Token 类型.
+     * 本实现前缀由各实现类以常量形式提供.</p>
+     *
+     * @return 类型前缀
      */
     String getPrefix();
 

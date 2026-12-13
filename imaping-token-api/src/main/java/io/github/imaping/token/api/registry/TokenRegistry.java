@@ -1,11 +1,14 @@
 package io.github.imaping.token.api.registry;
 
 import io.github.imaping.token.api.authentication.AuthenticationAwareToken;
+import io.github.imaping.token.api.model.RefreshToken;
 import io.github.imaping.token.api.model.TimeoutAccessToken;
 import io.github.imaping.token.api.model.Token;
 import org.jooq.lambda.Unchecked;
 
 import java.util.Collection;
+import java.util.List;
+import java.util.Objects;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -63,24 +66,54 @@ public interface TokenRegistry {
     Token getToken(String tokenId, Predicate<Token> predicate);
 
     /**
-     * Remove a specific token from the registry.
-     * If token to delete is TGT then related service tokens are removed as well.
+     * 从注册表中删除指定 Token.
      *
-     * @param tokenId The id of the token to delete.
-     * @return the number of tokens deleted including children.
+     * <p>删除只作用于该 Token 自身,不会连带删除与其关联的其他 Token;若需要同时吊销
+     * 某个 access token 对应的 refresh token,请显式调用 {@link #deleteRefreshTokensFor(String)}.</p>
+     *
+     * @param tokenId 待删除的 Token 标识
+     * @return 实际删除的 Token 数量
      * @throws Exception the exception
      */
     int deleteToken(String tokenId) throws Exception;
 
     /**
-     * Remove a specific token from the registry.
-     * If token to delete is TGT then related service tokens, etc are removed as well.
+     * 从注册表中删除指定 Token.
      *
-     * @param tokenId The id of the token to delete.
-     * @return the number of tokens deleted including children.
+     * <p>删除只作用于该 Token 自身,不会连带删除与其关联的其他 Token.</p>
+     *
+     * @param token 待删除的 Token
+     * @return 实际删除的 Token 数量
      * @throws Exception the exception
      */
-    int deleteToken(Token tokenId) throws Exception;
+    int deleteToken(Token token) throws Exception;
+
+    /**
+     * 吊销与指定 access token 关联的所有 refresh token.
+     *
+     * <p>默认实现通过遍历注册表并按 {@link RefreshToken#getAccessTokenId()} 匹配,
+     * 适用于遍历成本可控的实现 (内存 / 缓存 / Redis);数据库实现应覆盖为带索引的查询.</p>
+     *
+     * @param accessTokenId access token 标识
+     * @return 删除的 refresh token 数量
+     * @throws Exception the exception
+     */
+    default int deleteRefreshTokensFor(final String accessTokenId) throws Exception {
+        if (accessTokenId == null || accessTokenId.isBlank()) {
+            return 0;
+        }
+        final List<String> refreshTokenIds;
+        try (Stream<? extends Token> tokens = getTokens(
+                token -> token instanceof RefreshToken refreshToken
+                        && accessTokenId.equals(refreshToken.getAccessTokenId()))) {
+            refreshTokenIds = tokens.map(Token::getId).filter(Objects::nonNull).toList();
+        }
+        int deleted = 0;
+        for (final String refreshTokenId : refreshTokenIds) {
+            deleted += deleteToken(refreshTokenId);
+        }
+        return deleted;
+    }
 
     /**
      * Delete all tokens from the registry.
@@ -119,9 +152,9 @@ public interface TokenRegistry {
     Token updateToken(Token token) throws Exception;
 
     /**
-     * Computes the number of SSO sessions stored in the token registry.
+     * 统计注册表中当前的会话数量.
      *
-     * @return Number of token-granting tokens in the registry at time of invocation or {@link Integer#MIN_VALUE} if unknown.
+     * @return 会话类 Token 的数量;实现无法统计时返回 {@link Long#MIN_VALUE}
      */
     long sessionCount();
 

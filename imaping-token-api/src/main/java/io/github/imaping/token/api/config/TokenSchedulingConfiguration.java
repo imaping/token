@@ -39,7 +39,7 @@ public class TokenSchedulingConfiguration {
             return new DefaultTokenRegistryCleaner(lockRepository, tokenRegistry);
         }
         log.debug("Token registry cleaner is not enabled. "
-                + "Expired tokens are not forcefully cleaned by CAS. It is up to the token registry itself to "
+                + "Expired tokens are not forcefully cleaned by the framework. It is up to the token registry itself to "
                 + "clean up tokens based on its own expiration and eviction policies.");
         return NoOpTokenRegistryCleaner.getInstance();
     }

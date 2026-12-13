@@ -1,6 +1,7 @@
 package io.github.imaping.token.api.session;
 
 import io.github.imaping.token.api.authentication.AuthenticationAwareToken;
+import io.github.imaping.token.api.model.TimeoutAccessToken;
 import io.github.imaping.token.api.model.Token;
 import io.github.imaping.token.api.registry.TokenRegistry;
 import lombok.RequiredArgsConstructor;
@@ -69,7 +70,12 @@ public class DefaultTokenSessionService implements TokenSessionService {
         if (!hasOwnedToken(principalId, token)) {
             return 0;
         }
-        return tokenRegistry.deleteToken(tokenId);
+        int deleted = tokenRegistry.deleteToken(tokenId);
+        // 会话被吊销时同步吊销其 refresh token,避免旧会话通过续签重新获得访问能力
+        if (token instanceof TimeoutAccessToken) {
+            deleted += tokenRegistry.deleteRefreshTokensFor(tokenId);
+        }
+        return deleted;
     }
 
     @Override
@@ -100,6 +106,7 @@ public class DefaultTokenSessionService implements TokenSessionService {
         long deleted = 0;
         for (String tokenId : tokenIds) {
             deleted += tokenRegistry.deleteToken(tokenId);
+            deleted += tokenRegistry.deleteRefreshTokensFor(tokenId);
         }
         return deleted;
     }
