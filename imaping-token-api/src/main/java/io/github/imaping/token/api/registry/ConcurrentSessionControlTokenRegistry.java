@@ -3,6 +3,8 @@ package io.github.imaping.token.api.registry;
 import io.github.imaping.token.api.authentication.AuthenticationAwareToken;
 import io.github.imaping.token.api.exception.ConcurrentSessionControlException;
 import io.github.imaping.token.api.lock.LockRepository;
+import io.github.imaping.token.api.model.RefreshToken;
+import io.github.imaping.token.api.model.TimeoutAccessToken;
 import io.github.imaping.token.api.model.Token;
 import io.github.imaping.token.configuration.model.token.ConcurrentSessionOverflowStrategy;
 import io.github.imaping.token.configuration.model.token.ConcurrentSessionProperties;
@@ -14,6 +16,7 @@ import org.springframework.util.StringUtils;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -57,9 +60,11 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
         final String lockKey = "concurrent-session:" + principalId;
         lockRepository.execute(lockKey, () -> {
             try {
-                enforceLimit(principalId, maxSessions);
+                enforceLimit(principalId, maxSessions, token);
                 delegate.addToken(token);
                 return token;
+            } catch (ConcurrentSessionControlException e) {
+                throw e;
             } catch (Exception e) {
                 throw new ConcurrentSessionControlException("Failed to add token with concurrent session control", e);
             }
@@ -67,21 +72,52 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
                 "Failed to acquire lock for concurrent session control of principal [" + principalId + "]"));
     }
 
-    private void enforceLimit(final String principalId, final int maxSessions) throws Exception {
+    private void enforceLimit(final String principalId, final int maxSessions, final Token incomingToken) throws Exception {
         // 以 principal 维度的有效 Token 集合作为输入,避免在数据库/远端存储上执行全量扫描;
         // 使用 getTokensFor 而非仅限 TimeoutAccessToken 的 getSessionsFor,保证自定义 enabledTokenTypes 语义一致.
-        final Predicate<Token> predicate = controlledSessionPredicate(principalId);
-        try (Stream<? extends Token> sessions = delegate.getTokensFor(principalId)) {
-            final List<Token> activeSessions = sessions
-                    .filter(predicate)
-                    .sorted(SESSION_ORDER)
-                    .collect(ArrayList::new, ArrayList::add, ArrayList::addAll);
+        final Predicate<Token> sessionPredicate = controlledSessionPredicate(principalId);
+        final boolean trackOrphanRefreshTokens = incomingToken instanceof TimeoutAccessToken;
+        final List<Token> activeSessions = new ArrayList<>();
+        final List<RefreshToken> activeRefreshTokens = new ArrayList<>();
 
-            if (activeSessions.size() < maxSessions) {
-                return;
-            }
-            applyOverflowStrategy(principalId, activeSessions, maxSessions);
+        try (Stream<? extends Token> tokens = delegate.getTokensFor(principalId)) {
+            tokens.forEach(candidate -> {
+                if (candidate == null || candidate.isExpired() || !principalId.equals(getPrincipalId(candidate))) {
+                    return;
+                }
+                if (sessionPredicate.test(candidate)) {
+                    activeSessions.add(candidate);
+                } else if (trackOrphanRefreshTokens && candidate instanceof RefreshToken refreshToken) {
+                    activeRefreshTokens.add(refreshToken);
+                }
+            });
         }
+
+        activeSessions.sort(SESSION_ORDER);
+        final List<RefreshToken> orphanRefreshTokens = resolveOrphanRefreshTokens(activeSessions, activeRefreshTokens);
+        applyOverflowStrategy(principalId, activeSessions, orphanRefreshTokens, maxSessions);
+    }
+
+    private List<RefreshToken> resolveOrphanRefreshTokens(final List<Token> activeSessions,
+                                                          final List<RefreshToken> activeRefreshTokens) {
+        if (activeRefreshTokens.isEmpty()) {
+            return List.of();
+        }
+        final Set<String> activeSessionIds = new HashSet<>(activeSessions.size());
+        for (final Token session : activeSessions) {
+            if (session.getId() != null) {
+                activeSessionIds.add(session.getId());
+            }
+        }
+        final List<RefreshToken> orphans = new ArrayList<>();
+        for (final RefreshToken refreshToken : activeRefreshTokens) {
+            final String linkedAccessTokenId = refreshToken.getAccessTokenId();
+            if (!StringUtils.hasText(linkedAccessTokenId) || !activeSessionIds.contains(linkedAccessTokenId)) {
+                orphans.add(refreshToken);
+            }
+        }
+        orphans.sort(SESSION_ORDER);
+        return orphans;
     }
 
     private Predicate<Token> controlledSessionPredicate(final String principalId) {
@@ -93,22 +129,52 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
 
     private void applyOverflowStrategy(final String principalId,
                                        final List<Token> activeSessions,
+                                       final List<RefreshToken> orphanRefreshTokens,
                                        final int maxSessions) throws Exception {
         if (properties.getOverflowStrategy() == ConcurrentSessionOverflowStrategy.DENY_NEW_LOGIN) {
-            throw new ConcurrentSessionControlException(
-                    "Principal [" + principalId + "] already has the maximum number of active sessions: " + maxSessions);
+            if (activeSessions.size() >= maxSessions) {
+                throw new ConcurrentSessionControlException(
+                        "Principal [" + principalId + "] already has the maximum number of active sessions: " + maxSessions);
+            }
+            // 活跃会话未超限时允许登录，但需要清理超额的孤儿 refresh token，防止旧设备凭过期会话的 RT 复活
+            int orphansToDelete = activeSessions.size() + orphanRefreshTokens.size() - maxSessions + 1;
+            for (final RefreshToken orphan : orphanRefreshTokens) {
+                if (orphansToDelete <= 0) {
+                    return;
+                }
+                log.info("Deleting orphan refresh token [{}] for principal [{}] due to concurrent session limit [{}]",
+                        orphan.getId(), principalId, maxSessions);
+                delegate.deleteToken(orphan);
+                orphansToDelete--;
+            }
+            return;
         }
 
-        int sessionsToDelete = activeSessions.size() - maxSessions + 1;
-        for (Token session : activeSessions) {
+        final List<Token> evictableSessions = new ArrayList<>(activeSessions.size() + orphanRefreshTokens.size());
+        evictableSessions.addAll(activeSessions);
+        evictableSessions.addAll(orphanRefreshTokens);
+        evictableSessions.sort(SESSION_ORDER);
+
+        if (evictableSessions.size() < maxSessions) {
+            return;
+        }
+
+        int sessionsToDelete = evictableSessions.size() - maxSessions + 1;
+        for (final Token session : evictableSessions) {
             if (sessionsToDelete <= 0) {
                 return;
             }
-            log.info("Deleting existing session [{}] for principal [{}] due to concurrent session limit [{}]",
-                    session.getId(), principalId, maxSessions);
-            delegate.deleteToken(session);
-            // 会话被踢出时必须连同其 refresh token 一并吊销,否则旧会话仍可静默续签
-            delegate.deleteRefreshTokensFor(session.getId());
+            if (session instanceof RefreshToken) {
+                log.info("Deleting orphan refresh token [{}] for principal [{}] due to concurrent session limit [{}]",
+                        session.getId(), principalId, maxSessions);
+                delegate.deleteToken(session);
+            } else {
+                log.info("Deleting existing session [{}] for principal [{}] due to concurrent session limit [{}]",
+                        session.getId(), principalId, maxSessions);
+                delegate.deleteToken(session);
+                // 会话被踢出时必须连同其 refresh token 一并吊销,否则旧会话仍可静默续签
+                delegate.deleteRefreshTokensFor(session.getId());
+            }
             sessionsToDelete--;
         }
     }
@@ -116,6 +182,7 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
     private boolean shouldControlToken(final Token token) {
         return properties.isEnabled()
                 && token != null
+                && !(token instanceof RefreshToken)
                 && matchesConfiguredType(token.getClass());
     }
 
@@ -177,6 +244,11 @@ public class ConcurrentSessionControlTokenRegistry implements TokenRegistry {
     @Override
     public int deleteRefreshTokensFor(final String accessTokenId) throws Exception {
         return delegate.deleteRefreshTokensFor(accessTokenId);
+    }
+
+    @Override
+    public int deleteRefreshTokensForPrincipal(final String principalId, final String excludeAccessTokenId) throws Exception {
+        return delegate.deleteRefreshTokensForPrincipal(principalId, excludeAccessTokenId);
     }
 
     @Override

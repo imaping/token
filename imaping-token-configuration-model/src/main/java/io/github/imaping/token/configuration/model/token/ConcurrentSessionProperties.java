@@ -32,7 +32,9 @@ public class ConcurrentSessionProperties {
 
     /**
      * 启用并发会话控制的 Token 类型列表。
-     * 支持简单类名或完整类名。
+     *
+     * <p>支持简单类名、完整类名、接口或父类名，仅作用于会话/访问令牌类型；
+     * {@code RefreshToken} 会被自动排除，不会作为独立会话计数，而是随其关联会话一并吊销或清理。</p>
      */
     private List<String> enabledTokenTypes = new ArrayList<>(List.of("TimeoutAccessToken"));
 }

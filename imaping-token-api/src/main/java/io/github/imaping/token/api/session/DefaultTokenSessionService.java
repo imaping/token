@@ -53,12 +53,17 @@ public class DefaultTokenSessionService implements TokenSessionService {
         if (!StringUtils.hasText(tokenId)) {
             return null;
         }
-        return toSession(tokenRegistry.getToken(tokenId), null);
+        final Token token = tokenRegistry.getToken(tokenId);
+        if (!(token instanceof TimeoutAccessToken)) {
+            return null;
+        }
+        return toSession(token, null);
     }
 
     @Override
     public boolean isSessionActive(final String principalId, final String tokenId) {
-        return hasOwnedToken(principalId, tokenRegistry.getToken(tokenId));
+        final Token token = tokenRegistry.getToken(tokenId);
+        return token instanceof TimeoutAccessToken && !token.isExpired() && hasOwnedToken(principalId, token);
     }
 
     @Override
@@ -67,14 +72,12 @@ public class DefaultTokenSessionService implements TokenSessionService {
             return 0;
         }
         Token token = tokenRegistry.getToken(tokenId);
-        if (!hasOwnedToken(principalId, token)) {
+        if (!(token instanceof TimeoutAccessToken) || !hasOwnedToken(principalId, token)) {
             return 0;
         }
         int deleted = tokenRegistry.deleteToken(tokenId);
         // 会话被吊销时同步吊销其 refresh token,避免旧会话通过续签重新获得访问能力
-        if (token instanceof TimeoutAccessToken) {
-            deleted += tokenRegistry.deleteRefreshTokensFor(tokenId);
-        }
+        deleted += tokenRegistry.deleteRefreshTokensFor(tokenId);
         return deleted;
     }
 
@@ -108,6 +111,8 @@ public class DefaultTokenSessionService implements TokenSessionService {
             deleted += tokenRegistry.deleteToken(tokenId);
             deleted += tokenRegistry.deleteRefreshTokensFor(tokenId);
         }
+        // 清理其关联 access token 已过期、但本身仍存活的残留 refresh token，防止全端下线/踢人后凭旧 RT 复活
+        deleted += tokenRegistry.deleteRefreshTokensForPrincipal(principalId, excludeTokenId);
         return deleted;
     }
 

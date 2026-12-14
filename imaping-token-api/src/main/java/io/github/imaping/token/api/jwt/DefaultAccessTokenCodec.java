@@ -69,9 +69,17 @@ public class DefaultAccessTokenCodec implements AccessTokenCodec {
             return DecodedAccessToken.plain(tokenValue);
         }
         try {
-            Claims claims = Jwts.parser()
+            final TokenJwtProperties jwtProperties = properties.getAccessToken().getJwt();
+            var parserBuilder = Jwts.parser()
                     .verifyWith(secretKey())
-                    .clockSkewSeconds(properties.getAccessToken().getJwt().getAllowedClockSkewSeconds())
+                    .clockSkewSeconds(jwtProperties.getAllowedClockSkewSeconds());
+            if (StringUtils.hasText(jwtProperties.getIssuer())) {
+                parserBuilder.requireIssuer(jwtProperties.getIssuer());
+            }
+            if (StringUtils.hasText(jwtProperties.getAudience())) {
+                parserBuilder.requireAudience(jwtProperties.getAudience());
+            }
+            Claims claims = parserBuilder
                     .build()
                     .parseSignedClaims(tokenValue)
                     .getPayload();

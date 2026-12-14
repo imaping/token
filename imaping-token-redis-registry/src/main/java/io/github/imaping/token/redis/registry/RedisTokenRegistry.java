@@ -10,6 +10,9 @@ import lombok.val;
 import org.apache.commons.lang3.BooleanUtils;
 import org.apache.commons.lang3.StringUtils;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
@@ -36,10 +39,15 @@ public class RedisTokenRegistry extends AbstractTokenRegistry {
 
     private final TokenRedisTemplate<String, Object> client;
 
-    private static Long getTimeout(final Token token) {
+    private static Long getTimeout(final Token token, final ZonedDateTime now) {
         long ttl = defaultIfNegative(token.getExpirationPolicy().getTimeToLive());
         long idle = defaultIfNegative(token.getExpirationPolicy().getTimeToIdle());
         long timeout = ttl > 0 && idle > 0 ? Math.min(ttl, idle) : Math.max(ttl, idle);
+        if (token instanceof RefreshToken refreshToken && refreshToken.getAbsoluteExpirationTime() != null) {
+            Duration remaining = Duration.between(now, refreshToken.getAbsoluteExpirationTime());
+            long remainingSeconds = Math.max(1L, remaining.getSeconds());
+            timeout = timeout > 0 ? Math.min(timeout, remainingSeconds) : remainingSeconds;
+        }
         if (timeout > Integer.MAX_VALUE) {
             return (long) Integer.MAX_VALUE;
         } else if (timeout <= 0) {
@@ -129,12 +137,13 @@ public class RedisTokenRegistry extends AbstractTokenRegistry {
     }
 
     @Override
-    public void addTokentInternal(final Token token) {
+    public void addTokentInternal(final Token token) throws Exception {
         try {
             log.debug("Adding token [{}]", token);
             storeToken(token);
         } catch (final Exception e) {
             log.error("Failed to add [{}]", token, e);
+            throw e;
         }
     }
 
@@ -169,14 +178,20 @@ public class RedisTokenRegistry extends AbstractTokenRegistry {
     }
 
     @Override
-    public Token updateToken(final Token token) {
+    public Token updateToken(final Token token) throws Exception {
         try {
             log.debug("Updating token [{}]", token);
+            if (token == null || token.isExpired()) {
+                if (token != null) {
+                    deleteToken(token.getId());
+                }
+                return token;
+            }
             return storeToken(token);
         } catch (final Exception e) {
             log.error("Failed to update [{}]", token, e);
+            throw e;
         }
-        return null;
     }
 
     @Override
@@ -200,13 +215,25 @@ public class RedisTokenRegistry extends AbstractTokenRegistry {
     }
 
     private Token storeToken(final Token token) {
+        if (token.isExpired()) {
+            log.debug("Skipping storing expired token [{}]", token.getId());
+            return token;
+        }
+        final Clock clock = token.getExpirationPolicy() != null ? token.getExpirationPolicy().getClock() : Clock.systemUTC();
+        final ZonedDateTime now = ZonedDateTime.now(clock);
+        if (token instanceof RefreshToken refreshToken
+                && refreshToken.getAbsoluteExpirationTime() != null
+                && !refreshToken.getAbsoluteExpirationTime().isAfter(now)) {
+            log.debug("Skipping storing refresh token [{}] whose absolute expiration has elapsed", token.getId());
+            return token;
+        }
         final String tokenId = token.getId();
         final String principalId = getPrincipalIdFrom(token);
         final String previousPrincipalId = resolvePrincipalId(tokenId);
         if (StringUtils.isNotBlank(previousPrincipalId) && !StringUtils.equals(previousPrincipalId, principalId)) {
             cleanupPrincipalSession(previousPrincipalId, tokenId);
         }
-        final long timeout = getTimeout(token);
+        final long timeout = getTimeout(token, now);
         storeValue(getTokenRedisKey(tokenId), token, timeout);
         if (StringUtils.isNotBlank(principalId)) {
             storeValue(getTokenOwnerIndexKey(tokenId), principalId, timeout);

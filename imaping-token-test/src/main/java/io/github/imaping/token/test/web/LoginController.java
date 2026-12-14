@@ -82,7 +82,7 @@ public class LoginController {
         if (StringUtils.hasText(resolvedRefreshToken)) {
             deleted = tokenRefreshService.revokeGrant(resolvedRefreshToken);
         } else if (StringUtils.hasText(SecurityContextUtil.getCurrentTokenId())) {
-            deleted = tokenRegistry.deleteToken(SecurityContextUtil.getCurrentTokenId());
+            deleted = tokenRefreshService.revokeByAccessToken(SecurityContextUtil.getCurrentTokenId());
         }
         writeAccessTokenCookie(response, "", 0);
         clearRefreshTokenCookie(response);
@@ -109,7 +109,9 @@ public class LoginController {
             clearRefreshTokenCookie(response);
             return;
         }
-        long maxAgeSeconds = Math.max(Duration.between(ZonedDateTime.now(refreshTokenExpiresAt.getZone()), refreshTokenExpiresAt).getSeconds(), 0);
+        long maxAgeSeconds = refreshTokenExpiresAt != null
+                ? Math.max(Duration.between(ZonedDateTime.now(refreshTokenExpiresAt.getZone()), refreshTokenExpiresAt).getSeconds(), 0)
+                : -1;
         final var cookieProperties = properties.getRefreshToken().getCookie();
         response.addHeader(HttpHeaders.SET_COOKIE,
                 buildCookie(properties.getRefreshToken().getCookieName(), refreshTokenValue, maxAgeSeconds, cookieProperties).toString());

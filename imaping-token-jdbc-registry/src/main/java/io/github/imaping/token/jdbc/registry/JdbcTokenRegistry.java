@@ -3,6 +3,7 @@ package io.github.imaping.token.jdbc.registry;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import io.github.imaping.token.api.expiration.ExpirationPolicy;
+import io.github.imaping.token.api.model.DefaultRefreshToken;
 import io.github.imaping.token.api.model.RefreshToken;
 import io.github.imaping.token.api.model.TimeoutAccessToken;
 import io.github.imaping.token.api.model.Token;
@@ -223,6 +224,48 @@ public class JdbcTokenRegistry extends AbstractTokenRegistry {
                 new LambdaQueryWrapper<JdbcTokenEntity>()
                         .select(JdbcTokenEntity::getId)
                         .eq(JdbcTokenEntity::getAccessTokenId, normalizedId));
+        if (refreshTokens.isEmpty()) {
+            return 0;
+        }
+        final List<String> refreshTokenIds = refreshTokens.stream()
+                .map(JdbcTokenEntity::getId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toList());
+        if (refreshTokenIds.isEmpty()) {
+            return 0;
+        }
+        return tokenRegistryMapper.deleteByIds(refreshTokenIds);
+    }
+
+    /**
+     * 按主体标识直接查询并删除关联的 refresh token，可选排除某个仍需保留的 access token 对应的 refresh token。
+     *
+     * <p>走 {@code principal_id} 索引并仅筛选 {@code access_token_id IS NOT NULL} 的 refresh token 行，
+     * 避免遗漏其关联 access token 早已过期的残留 refresh token。</p>
+     *
+     * @param principalId          主体标识
+     * @param excludeAccessTokenId 需要排除保留的 access token 标识，可为 {@code null}
+     * @return 删除的 refresh token 数量
+     */
+    @Override
+    public int deleteRefreshTokensForPrincipal(final String principalId, final String excludeAccessTokenId) {
+        final String normalizedPrincipalId = StringUtils.trimToNull(principalId);
+        if (normalizedPrincipalId == null) {
+            return 0;
+        }
+        final String normalizedExclude = StringUtils.trimToNull(excludeAccessTokenId);
+        final LambdaQueryWrapper<JdbcTokenEntity> wrapper = new LambdaQueryWrapper<JdbcTokenEntity>()
+                .select(JdbcTokenEntity::getId)
+                .eq(JdbcTokenEntity::getPrincipalId, normalizedPrincipalId)
+                .and(w -> w.isNotNull(JdbcTokenEntity::getAccessTokenId)
+                        .or()
+                        .eq(JdbcTokenEntity::getTokenType, DefaultRefreshToken.class.getName()));
+        if (normalizedExclude != null) {
+            wrapper.and(w -> w.isNull(JdbcTokenEntity::getAccessTokenId)
+                    .or()
+                    .ne(JdbcTokenEntity::getAccessTokenId, normalizedExclude));
+        }
+        final List<JdbcTokenEntity> refreshTokens = tokenRegistryMapper.selectList(wrapper);
         if (refreshTokens.isEmpty()) {
             return 0;
         }
@@ -504,10 +547,19 @@ public class JdbcTokenRegistry extends AbstractTokenRegistry {
         final LocalDateTime idleExpiry = timeToIdle > 0 && idleBase != null
                 ? idleBase.plusSeconds(timeToIdle)
                 : null;
+        LocalDateTime resolved;
         if (ttlExpiry != null && idleExpiry != null) {
-            return ttlExpiry.isBefore(idleExpiry) ? ttlExpiry : idleExpiry;
+            resolved = ttlExpiry.isBefore(idleExpiry) ? ttlExpiry : idleExpiry;
+        } else {
+            resolved = ttlExpiry != null ? ttlExpiry : idleExpiry;
         }
-        return ttlExpiry != null ? ttlExpiry : idleExpiry;
+        if (token instanceof RefreshToken refreshToken && refreshToken.getAbsoluteExpirationTime() != null) {
+            final LocalDateTime absoluteExpiry = toUtc(refreshToken.getAbsoluteExpirationTime());
+            if (resolved == null || (absoluteExpiry != null && absoluteExpiry.isBefore(resolved))) {
+                resolved = absoluteExpiry;
+            }
+        }
+        return resolved;
     }
 
     private static long nonNegative(final Long value) {

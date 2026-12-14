@@ -22,6 +22,7 @@ public class TokenGrant implements Serializable {
 
     private final String tokenType;
     private final String accessToken;
+    private final String accessTokenId;
     private final ZonedDateTime accessTokenExpiresAt;
     private final String refreshToken;
     private final ZonedDateTime refreshTokenExpiresAt;

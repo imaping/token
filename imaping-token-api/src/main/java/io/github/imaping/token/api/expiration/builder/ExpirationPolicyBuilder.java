@@ -3,7 +3,6 @@ package io.github.imaping.token.api.expiration.builder;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import io.github.imaping.token.api.expiration.ExpirationPolicy;
 import io.github.imaping.token.api.model.Token;
-import org.apache.commons.lang3.math.NumberUtils;
 import org.springframework.util.StringUtils;
 
 import java.io.Serializable;
@@ -21,16 +20,41 @@ public interface ExpirationPolicyBuilder<T extends Token> extends Serializable {
     ExpirationPolicy buildTokenExpirationPolicy();
 
     default Duration newDuration(final String value) {
-        if ("0".equalsIgnoreCase(value) || "NEVER".equalsIgnoreCase(value) || !StringUtils.hasText(value)) {
+        return parseDuration(value);
+    }
+
+    static Duration parseDuration(final String value) {
+        if (!StringUtils.hasText(value)) {
             return Duration.ZERO;
         }
-        if ("-1".equalsIgnoreCase(value) || !StringUtils.hasText(value) || "INFINITE".equalsIgnoreCase(value)) {
-            return Duration.ofDays(Integer.MAX_VALUE);
+        final String trimmed = value.trim();
+        if ("0".equalsIgnoreCase(trimmed) || "NEVER".equalsIgnoreCase(trimmed)) {
+            return Duration.ZERO;
         }
-        if (NumberUtils.isCreatable(value)) {
-            return Duration.ofSeconds(Long.parseLong(value));
+        if ("-1".equalsIgnoreCase(trimmed) || "INFINITE".equalsIgnoreCase(trimmed)) {
+            return Duration.ofSeconds(Integer.MAX_VALUE);
         }
-        return Duration.parse(value);
+        if (isSignedInteger(trimmed)) {
+            long seconds = Long.parseLong(trimmed);
+            return seconds <= 0 ? Duration.ZERO : Duration.ofSeconds(seconds);
+        }
+        return Duration.parse(trimmed);
+    }
+
+    private static boolean isSignedInteger(final String value) {
+        int start = 0;
+        if (value.startsWith("+") || value.startsWith("-")) {
+            if (value.length() == 1) {
+                return false;
+            }
+            start = 1;
+        }
+        for (int i = start; i < value.length(); i++) {
+            if (!Character.isDigit(value.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 }
 

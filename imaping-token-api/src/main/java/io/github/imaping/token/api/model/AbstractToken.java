@@ -80,7 +80,12 @@ public abstract class AbstractToken implements Token, AuthenticationAwareToken {
         this.lastTimeUsed = this.creationTime;
         this.expirationPolicy = expirationPolicy;
         this.authentication = authentication;
-        authentication.getPrincipal().getUserInfo().setAccessToken(id);
+        if (!(this instanceof RefreshToken)
+                && authentication != null
+                && authentication.getPrincipal() != null
+                && authentication.getPrincipal().getUserInfo() != null) {
+            authentication.getPrincipal().getUserInfo().setAccessToken(id);
+        }
     }
 
     @Override

@@ -344,13 +344,14 @@ spring:
   - 小于 `1` 会被视为非法配置并在写入 Token 时抛出异常
 
 - **overflowStrategy**:
-  - `INVALIDATE_OLDEST`: 删除当前账号最早创建的旧会话,为新登录让位
-  - `DENY_NEW_LOGIN`: 拒绝本次新登录,保留已有会话
+  - `INVALIDATE_OLDEST`: 删除当前账号最早创建的旧会话（含过期会话残留的孤儿 RefreshToken）并级联吊销关联 RefreshToken,为新登录让位
+  - `DENY_NEW_LOGIN`: 当未过期的活跃会话数已达上限时拒绝本次新登录;若活跃会话数未达上限但存在旧会话过期后残留的孤儿 RefreshToken,则允许重新密码登录并清理超额的孤儿 RefreshToken,避免用户被长期锁在登录页外,同时防止旧设备凭残留 RefreshToken 静默复活
 
 - **enabledTokenTypes**:
-  - 支持简单类名、完整类名,也支持按接口或父类匹配
+  - 支持简单类名、完整类名,也支持按接口或父类匹配,仅作用于会话/访问令牌类型
   - 默认仅 `TimeoutAccessToken` 生效
   - `HardTimeoutToken` 默认不受影响,除非显式加入该列表
+  - `RefreshToken` 会被自动排除,不会作为独立会话参与计数,而是随其关联会话联动吊销与清理
 
 **多实例说明:**
 
@@ -566,25 +567,30 @@ Refresh Token 用于续签 AccessToken。当前实现默认启用,并在刷新�
 | 配置项 | 类型 | 默认值 | 说明 | 示例 |
 |--------|------|--------|------|------|
 | `imaping.token.refreshToken.enabled` | `boolean` | `true` | 是否启用 RefreshToken 机制 | `true` |
-| `imaping.token.refreshToken.timeToKillInSeconds` | `String` (Duration) | `"P30D"` | RefreshToken 固定有效期 | `"P14D"` |
+| `imaping.token.refreshToken.issueMode` | `Enum` | `"ALWAYS"` | 签发模式:`ALWAYS`（所有会话签发）或 `JWT_ONLY`（仅 JWT 固定有效期模式签发） | `"JWT_ONLY"` |
+| `imaping.token.refreshToken.timeToKillInSeconds` | `String` (Duration) | `"P30D"` | 单次签发的 RefreshToken 固定有效期 | `"P14D"` |
+| `imaping.token.refreshToken.absoluteTimeToLiveInSeconds` | `String` (Duration) | `null`（不限制） | 同一登录轮换链的绝对最大有效期上限,防止无限续期 | `"P30D"` |
 | `imaping.token.refreshToken.cookieName` | `String` | `"refresh_token"` | RefreshToken Cookie 名称 | `"admin_refresh_token"` |
 | `imaping.token.refreshToken.cookie.httpOnly` | `boolean` | `true` | 是否启用 HttpOnly | `true` |
 | `imaping.token.refreshToken.cookie.secure` | `boolean` | `false` | 是否仅允许 HTTPS 发送 | `true` |
 | `imaping.token.refreshToken.cookie.sameSite` | `String` | `"Strict"` | SameSite 策略 | `"Lax"` |
+| `imaping.token.refreshToken.cookie.path` | `String` | `"/"` | Cookie 生效路径,生产建议缩小到刷新接口前缀 | `"/auth"` |
 
 **配置说明:**
 
-- **enabled**:
-  - `true`: 登录成功时签发 RefreshToken,`/refresh` 可用于续签
-  - `false`: 只签发 AccessToken,不会生成 RefreshToken
+- **enabled / issueMode**:
+  - `enabled=false`: 关闭 RefreshToken 机制,仅签发 AccessToken
+  - `issueMode=ALWAYS`（默认）: 无论普通滑动会话还是 JWT 模式,通过 `TokenRefreshService.issue()` 均签发 RefreshToken
+  - `issueMode=JWT_ONLY`: 仅在 `imaping.token.accessToken.createAsJwt=true`（固定有效期 JWT）时签发 RefreshToken;普通滑动过期 `TimeoutAccessToken` 不额外颁发 RefreshToken
 
-- **timeToKillInSeconds**:
-  - RefreshToken 使用固定时长过期策略,不会因为访问资源而续期
-  - `/refresh` 成功后会撤销旧 RefreshToken 并签发新的 RefreshToken
+- **timeToKillInSeconds 与 absoluteTimeToLiveInSeconds**:
+  - 两者均遵循统一时长解析语义:支持 ISO-8601（如 `P30D`）与秒数;`"0"` / `"NEVER"` 表示 0 秒（立即过期）;`"-1"` / `"INFINITE"` 表示近似无限（上限 `Integer.MAX_VALUE` 秒,约 68 年）
+  - `timeToKillInSeconds`: 单个 RefreshToken 的固定有效期,不会因为访问业务接口而滑动续期;每次 `/refresh` 会轮换签发新的 RefreshToken
+  - `absoluteTimeToLiveInSeconds`: 默认为 `null`（留空 / `"-1"` / `"INFINITE"` 均表示不限制绝对上限,与旧版本行为一致）;配置为正数时长（如 `"P30D"`）后,轮换产生的新 RefreshToken 有效期会自动截断至不超过首次登录起的绝对上限,防止通过持续刷新无限延长会话
 
 - **cookieName / cookie.\***:
   - RefreshToken 默认写入独立的 `HttpOnly` Cookie
-  - 推荐生产环境开启 `secure=true`,并按业务域名配置 `domain`
+  - 推荐生产环境开启 `secure=true`,将 `path` 缩小到认证/刷新接口路径前缀（如 `/auth` 或 `/refresh`）,并按业务域名配置 `domain`
 
 **示例:**
 ```yaml
@@ -592,12 +598,15 @@ imaping:
   token:
     refreshToken:
       enabled: true
+      issueMode: JWT_ONLY
       timeToKillInSeconds: P14D
+      absoluteTimeToLiveInSeconds: P30D
       cookieName: refresh_token
       cookie:
         httpOnly: true
         secure: true
         sameSite: Strict
+        path: /auth
 ```
 
 ---

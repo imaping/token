@@ -7,6 +7,9 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.Clock;
+import java.time.ZonedDateTime;
+
 /**
  * 默认的 refresh token 实现。
  */
@@ -20,12 +23,35 @@ public class DefaultRefreshToken extends AbstractToken implements RefreshToken {
 
     private String accessTokenId;
 
+    private ZonedDateTime absoluteExpirationTime;
+
     public DefaultRefreshToken(final String id,
                                final ExpirationPolicy expirationPolicy,
                                final Authentication<?> authentication,
                                final String accessTokenId) {
+        this(id, expirationPolicy, authentication, accessTokenId, null);
+    }
+
+    public DefaultRefreshToken(final String id,
+                               final ExpirationPolicy expirationPolicy,
+                               final Authentication<?> authentication,
+                               final String accessTokenId,
+                               final ZonedDateTime absoluteExpirationTime) {
         super(id, expirationPolicy, authentication);
         this.accessTokenId = accessTokenId;
+        this.absoluteExpirationTime = absoluteExpirationTime;
+    }
+
+    @Override
+    public boolean isExpired() {
+        if (super.isExpired()) {
+            return true;
+        }
+        if (this.absoluteExpirationTime != null) {
+            final Clock clock = getExpirationPolicy() != null ? getExpirationPolicy().getClock() : Clock.systemUTC();
+            return !this.absoluteExpirationTime.isAfter(ZonedDateTime.now(clock));
+        }
+        return false;
     }
 
     @Override

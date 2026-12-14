@@ -22,6 +22,7 @@ import io.github.imaping.token.api.registry.ConcurrentSessionControlTokenRegistr
 import io.github.imaping.token.api.registry.DefaultTokenRegistry;
 import io.github.imaping.token.api.registry.TokenRegistry;
 import io.github.imaping.token.api.refresh.DefaultTokenRefreshService;
+import io.github.imaping.token.api.refresh.TokenAuthenticationRefresher;
 import io.github.imaping.token.api.refresh.TokenRefreshService;
 import io.github.imaping.token.api.session.DefaultTokenSessionService;
 import io.github.imaping.token.api.session.TokenSessionService;
@@ -151,14 +152,30 @@ public class TokenApiConfig {
         };
     }
 
+    @Bean(name = TokenAuthenticationRefresher.BEAN_NAME)
+    @ConditionalOnMissingBean(name = TokenAuthenticationRefresher.BEAN_NAME)
+    public TokenAuthenticationRefresher tokenAuthenticationRefresher() {
+        return TokenAuthenticationRefresher.identity();
+    }
+
     @Bean(name = TokenRefreshService.BEAN_NAME)
     @ConditionalOnMissingBean(name = TokenRefreshService.BEAN_NAME)
     public TokenRefreshService tokenRefreshService(@Qualifier(TokenRegistry.BEAN_NAME) final TokenRegistry tokenRegistry,
                                                    final TimeoutTokenFactory timeoutTokenFactory,
                                                    final RefreshTokenFactory refreshTokenFactory,
                                                    final IMapingTokenConfigurationProperties properties,
-                                                   @Qualifier(AccessTokenCodec.BEAN_NAME) final AccessTokenCodec accessTokenCodec) {
-        return new DefaultTokenRefreshService(tokenRegistry, timeoutTokenFactory, refreshTokenFactory, properties, accessTokenCodec);
+                                                   @Qualifier(AccessTokenCodec.BEAN_NAME) final AccessTokenCodec accessTokenCodec,
+                                                   @Qualifier(LockRepository.BEAN_NAME) final LockRepository lockRepository,
+                                                   @Qualifier(TokenAuthenticationRefresher.BEAN_NAME) final TokenAuthenticationRefresher authenticationRefresher) {
+        return new DefaultTokenRefreshService(
+                tokenRegistry,
+                timeoutTokenFactory,
+                refreshTokenFactory,
+                properties,
+                accessTokenCodec,
+                lockRepository,
+                authenticationRefresher
+        );
     }
 
     private void validateJwtConfiguration(final IMapingTokenConfigurationProperties properties) {

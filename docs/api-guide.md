@@ -717,9 +717,13 @@ public class TokenStatisticsService {
 **核心流程:**
 
 1. 登录成功后调用 `tokenRefreshService.issue(authentication)`
-2. 返回 `TokenGrant`,其中包含 `accessToken` 与 `refreshToken`
+2. 返回 `TokenGrant`,其中包含 `accessToken`（普通 tokenId 或 JWT）、`accessTokenId`（注册表主键）与 `refreshToken`
 3. 调用 `/refresh` 或直接调用 `tokenRefreshService.refresh(refreshTokenId)`
-4. 框架会撤销旧 AccessToken 和旧 RefreshToken,再签发一对新的 Token
+4. 框架在分布式/本地互斥锁保护下校验并刷新用户状态,撤销旧 AccessToken 和旧 RefreshToken,再轮换签发一对新的 Token
+5. 注销或踢下线时可按场景调用:
+   - `revokeGrant(refreshTokenId)`: 按 RefreshToken 吊销本次授权（RT + 关联 AT）
+   - `revokeByAccessToken(accessTokenId)`: 按 AccessToken 吊销本次授权（AT + 关联 RT,传非 AccessToken 类型不会被误删）
+   - `revokeAllGrantsFor(principalId)`: 吊销指定用户的全部会话及所有存活 RefreshToken（含 AT 已过期但 RT 仍存活的残留授权）
 
 **示例:**
 
@@ -742,11 +746,33 @@ public class LoginController {
 }
 ```
 
+**续签时用户状态校验与权限刷新（`TokenAuthenticationRefresher` SPI）:**
+
+默认实现 `TokenAuthenticationRefresher.identity()` 会直接沿用登录时保存在 RefreshToken 中的 `Authentication` 快照。若业务需要在续签时复核账号是否被禁用/锁定或重新加载最新角色权限,请注册自定义 `tokenAuthenticationRefresher` Bean:
+
+```java
+@Bean(name = TokenAuthenticationRefresher.BEAN_NAME)
+public TokenAuthenticationRefresher tokenAuthenticationRefresher(UserService userService) {
+    return (authentication, refreshToken) -> {
+        String userId = String.valueOf(authentication.getPrincipal().getId());
+        UserEntity user = userService.findActiveUser(userId);
+        if (user == null || user.isDisabled()) {
+            // 返回 null 或抛出 TokenAuthenticationException 会阻断续签并吊销关联令牌对
+            return null;
+        }
+        return buildLatestAuthentication(user);
+    };
+}
+```
+
+> 提示: 若 `TokenAuthenticationRefresher` 抛出 `TokenAuthenticationException` 或返回 `null`,框架会自动吊销该 RefreshToken 及其关联 AccessToken;若抛出数据库超时等瞬时系统异常,框架会保留原令牌以便客户端重试。
+
 **关键点:**
 
-- RefreshToken 不可直接用于访问业务接口
-- RefreshToken 使用固定时长过期策略,不会滑动续期
-- 刷新成功后旧 RefreshToken 会立即失效
+- RefreshToken 不可直接用于访问业务接口,且传入 `/refresh` 的非 RefreshToken（如 AccessToken）不会被误删
+- 单个 RefreshToken 使用固定时长过期策略;如需限制整个轮换链的最长会话寿命,请配置 `imaping.token.refreshToken.absoluteTimeToLiveInSeconds`（如 `P30D`）
+- 刷新成功后旧 RefreshToken 与旧 AccessToken 会立即失效,并发刷新受 `LockRepository` 互斥保护
+- 若普通滑动会话不需要离线续签,建议将 `imaping.token.refreshToken.issueMode` 配置为 `JWT_ONLY`
 - 当前默认支持通过独立 `HttpOnly` Cookie `refresh_token` 自动读取续签
 
 ---

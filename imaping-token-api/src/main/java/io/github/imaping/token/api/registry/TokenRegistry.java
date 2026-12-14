@@ -200,5 +200,38 @@ public interface TokenRegistry {
     default Stream<? extends Token> getSessionsFor(final String principalId) {
         return getTokensFor(principalId).filter(TimeoutAccessToken.class::isInstance);
     }
+
+    /**
+     * 吊销指定主体下所有关联的 refresh token，可选排除某个仍需保留的 access token 对应的 refresh token。
+     *
+     * <p>用于全端下线、踢出其他会话及并发会话控制，防止 access token 过期后残留的 refresh token 绕过吊销。</p>
+     *
+     * @param principalId          主体标识
+     * @param excludeAccessTokenId 需要排除保留的 access token 标识，可为 {@code null}
+     * @return 删除的 refresh token 数量
+     * @throws Exception the exception
+     */
+    default int deleteRefreshTokensForPrincipal(final String principalId, final String excludeAccessTokenId) throws Exception {
+        if (principalId == null || principalId.isBlank()) {
+            return 0;
+        }
+        final List<String> refreshTokenIds;
+        try (Stream<? extends Token> tokens = getTokensFor(principalId)) {
+            refreshTokenIds = tokens
+                    .filter(RefreshToken.class::isInstance)
+                    .map(RefreshToken.class::cast)
+                    .filter(refreshToken -> excludeAccessTokenId == null
+                            || excludeAccessTokenId.isBlank()
+                            || !excludeAccessTokenId.equals(refreshToken.getAccessTokenId()))
+                    .map(Token::getId)
+                    .filter(Objects::nonNull)
+                    .toList();
+        }
+        int deleted = 0;
+        for (final String refreshTokenId : refreshTokenIds) {
+            deleted += deleteToken(refreshTokenId);
+        }
+        return deleted;
+    }
 }
 
